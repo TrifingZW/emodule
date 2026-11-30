@@ -1,18 +1,8 @@
 //! WC4 世界地形数据（`world.bin`）。
 
-use std::{fs, path::Path};
+use bincode::{Decode, Encode, config};
 
-use bevy::prelude::*;
-use bincode::{Decode, Encode};
-
-use crate::wc4::{
-    Wc4Error,
-    codec::{decode, decode_sequence},
-    grid::grid_to_index,
-};
-
-/// 世界地形文件路径。
-const WORLD_BIN_PATH: &str = "assets/world.bin";
+use crate::wc4::{Wc4Error, codec::decode_sequence, grid::grid_to_index};
 
 /// WC4 世界地形文件头。
 #[derive(Debug, Default, Clone, Copy, Encode, Decode)]
@@ -52,7 +42,7 @@ pub(crate) struct Topography {
     pub(crate) decoration_b_x: i8,
     /// 装饰 B 的像素偏移 Y。
     pub(crate) decoration_b_y: i8,
-    /// 水域标记。
+    /// 额外水陆标记；编辑器以 `type == 1` 判定水域。
     pub(crate) water: u8,
     /// 道路标记。
     pub(crate) road: u8,
@@ -63,30 +53,50 @@ pub(crate) struct Topography {
 }
 
 /// WC4 世界地形数据。
-#[derive(Debug, Default, Resource)]
+#[derive(Debug, Default)]
 pub(crate) struct Bin {
     /// 文件头。
     pub(crate) info: BinInfo,
     /// 全部地块，按行优先排列。
     pub(crate) topographies: Vec<Topography>,
+    /// 文件尾部未被当前格式识别的数据，保存时原样保留。
+    pub(crate) trailing: Vec<u8>,
 }
 
 impl Bin {
     /// 解析世界地形二进制数据。
     pub(crate) fn parse(buffer: &[u8]) -> Result<Self, Wc4Error> {
         let mut buffer = buffer;
-        let info: BinInfo = decode(&mut buffer)?;
+        let (info, read) = bincode::decode_from_slice::<BinInfo, _>(
+            buffer,
+            config::standard().with_fixed_int_encoding(),
+        )?;
+        buffer = buffer.get(read..).ok_or(Wc4Error::Invalid("地形文件头截断"))?;
         let topographies = decode_sequence(&mut buffer, info.land_count()?)?;
 
         Ok(Self {
             info,
             topographies,
+            trailing: buffer.to_vec(),
         })
     }
 
-    /// 从文件加载世界地形数据。
-    pub(crate) fn load(path: impl AsRef<Path>) -> Result<Self, Wc4Error> {
-        Self::parse(&fs::read(path)?)
+    /// 编码世界地形数据。
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, Wc4Error> {
+        let config = config::standard().with_fixed_int_encoding();
+        let mut bytes = bincode::encode_to_vec(self.info, config)?;
+
+        for topography in &self.topographies {
+            bytes.extend(bincode::encode_to_vec(topography, config)?);
+        }
+        bytes.extend_from_slice(&self.trailing);
+
+        Ok(bytes)
+    }
+
+    /// 判断当前数据是否可以无损写回。
+    pub(crate) fn saveable(&self, original: &[u8]) -> bool {
+        self.encode().is_ok_and(|encoded| encoded == original)
     }
 
     /// 返回指定世界坐标处的地块索引。
@@ -122,18 +132,9 @@ impl BinInfo {
     }
 }
 
-/// 加载 WC4 世界地形数据。
-pub(crate) fn load_wc4_bin(mut commands: Commands) {
-    match Bin::load(WORLD_BIN_PATH) {
-        Ok(bin) => {
-            commands.insert_resource(bin);
-        }
-        Err(error) => error!("加载 WC4 世界地形失败: {error}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use bevy::prelude::*;
     use bincode::config;
 
     use super::*;
@@ -174,6 +175,7 @@ mod tests {
         assert_eq!(parsed.topographies.len(), 4);
         assert_eq!(parsed.topographies[0].r#type, 1);
         assert_eq!(parsed.topographies[0].id, 7);
+        assert!(parsed.saveable(&encode_bin(info, &topographies)));
     }
 
     #[test]
@@ -210,6 +212,7 @@ mod tests {
                 ..default()
             },
             topographies: vec![Topography::default(); 4],
+            ..Default::default()
         };
 
         assert!(bin.topography(0, 0).is_some());
@@ -218,5 +221,19 @@ mod tests {
         assert!(bin.topography(0, -1).is_none());
         assert!(bin.topography(2, 0).is_none());
         assert!(bin.topography(0, 2).is_none());
+    }
+
+    #[test]
+    fn sample_world_round_trips_when_configured() {
+        let Ok(path) = std::env::var("EMODULE_SAMPLE_WORLD") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let bin = Bin::parse(&bytes).unwrap();
+
+        let encoded = bin.encode().unwrap();
+        let diff = bytes.iter().zip(&encoded).position(|(a, b)| a != b);
+        eprintln!("world original={} encoded={} diff={diff:?}", bytes.len(), encoded.len());
+        assert!(bin.saveable(&bytes), "sample world must round-trip losslessly");
     }
 }

@@ -27,7 +27,7 @@ pub(crate) fn decode_sequence<T: Decode<()>>(
         return Err(Wc4Error::Invalid("记录数量超出剩余数据长度"));
     }
 
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::new();
     for _ in 0..count {
         values.push(decode(buffer)?);
     }

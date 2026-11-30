@@ -2,10 +2,7 @@
 
 use bevy::{
     feathers::{
-        controls::{
-            ButtonVariant, FeathersButton, FeathersDialog, FeathersDialogBody, FeathersDialogClose,
-            FeathersDialogFooter, FeathersDialogHeader, FeathersFloatingDialog,
-        },
+        controls::{ButtonVariant, FeathersButton, FeathersDialogFooter, FeathersFloatingDialog},
         display::{caption, label_dim},
     },
     prelude::*,
@@ -15,10 +12,6 @@ use bevy::{
 /// 标记 About 对话框。
 #[derive(Component, Clone, Default)]
 pub(crate) struct AboutDialog;
-
-/// 标记退出确认对话框。
-#[derive(Component, Clone, Default)]
-pub(crate) struct QuitDialog;
 
 /// 打开 About 对话框。
 pub(crate) fn show_about(
@@ -33,76 +26,45 @@ pub(crate) fn show_about(
     commands.spawn_scene(bsn! {
         @FeathersFloatingDialog {
             @title: {"About".to_owned()},
-            @width: px(280),
+            @width: px(380),
             @contents: bsn_list! {
-                @caption("emodule: a minimal map editor shell.")
+                @caption("EModule: WC4 MOD map editor.")
                 --
-                @label_dim("Built with bevy_ui and Bevy Feathers.")
-            }
-        }
-        AboutDialog
-    });
-}
-
-/// 打开退出确认对话框。
-pub(crate) fn spawn_quit_dialog(
-    _: On<Activate>,
-    dialogs: Query<(), With<QuitDialog>>,
-    mut commands: Commands,
-) {
-    if !dialogs.is_empty() {
-        return;
-    }
-
-    commands.spawn_scene(bsn! {
-        @FeathersDialog {
-            @width: px(320),
-            @contents: bsn_list! {
-                @FeathersDialogHeader
-                Children [
-                    @caption("Quit")
-                    --
-                    @FeathersDialogClose
-                ]
+                @label_dim("Workspace 模式：游戏资源完全来自所选 MOD。")
                 --
-                @FeathersDialogBody
-                Children [
-                    @caption("Quit the editor?")
-                ]
+                @label_dim("Ctrl+O 打开工作区，Ctrl+Shift+O 打开场景，Ctrl+S 保存。")
+                --
+                @label_dim("Ctrl+W 关闭工作区，F5 重载场景，PageUp/PageDown 切换场景。")
                 --
                 @FeathersDialogFooter
                 Children [
                     @FeathersButton {
-                        @caption: bsn! { @caption("Cancel") },
-                    }
-                    on(request_close)
-                    --
-                    @FeathersButton {
                         @variant: ButtonVariant::Primary,
-                        @caption: bsn! { @caption("Quit") },
+                        @caption: bsn! { @caption("关闭") },
                     }
-                    on(quit_app)
+                    on(close_about)
                 ]
             }
         }
-        QuitDialog
-        on(close_dialog)
+        on(close_about_request)
+        AboutDialog
     });
 }
 
-/// 请求关闭包含被激活按钮的对话框。
-fn request_close(activate: On<Activate>, mut commands: Commands) {
-    commands.trigger(RequestClose {
-        source: activate.event_target(),
-    });
+/// 关闭 About 对话框。
+fn close_about(_: On<Activate>, dialogs: Query<Entity, With<AboutDialog>>, mut commands: Commands) {
+    for dialog in &dialogs {
+        commands.entity(dialog).try_despawn();
+    }
 }
 
-/// 退出应用。
-fn quit_app(_: On<Activate>, mut exit: MessageWriter<AppExit>) {
-    exit.write(AppExit::Success);
-}
-
-/// 关闭收到请求的对话框。
-fn close_dialog(close: On<RequestClose>, mut commands: Commands) {
-    commands.entity(close.event_target()).try_despawn();
+/// 处理 About 对话框的关闭请求。
+fn close_about_request(
+    _: On<RequestClose>,
+    dialogs: Query<Entity, With<AboutDialog>>,
+    mut commands: Commands,
+) {
+    for dialog in &dialogs {
+        commands.entity(dialog).try_despawn();
+    }
 }

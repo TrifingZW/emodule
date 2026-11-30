@@ -52,6 +52,7 @@ fn load_editor_font(mut commands: Commands, asset_server: Res<AssetServer>) {
 ///
 /// Feathers 控件在场景中硬编码 Fira Sans，因此在文本布局前统一替换字体来源，
 /// 保留控件自身的字号与字重。需要独立字体的文本可添加 [`CustomFont`]。
+#[allow(clippy::type_complexity)]
 fn apply_editor_font_to_ui(
     font: Res<EditorFont>,
     mut texts: Query<&mut TextFont, (With<Node>, Without<CustomFont>, Changed<TextFont>)>,

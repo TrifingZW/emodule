@@ -52,7 +52,7 @@ pub(crate) fn tile_summary(btl: &Btl, bin: &Bin, grid: IVec2) -> Option<TileSumm
     Some(TileSummary {
         grid,
         map,
-        water: topography.water != 0,
+        water: topography.r#type == 1,
         road: topography.road != 0,
         coast: topography.coast != 0,
     })
@@ -65,12 +65,12 @@ pub(crate) fn tile_field_names() -> &'static [&'static str] {
 
 /// 返回地块所属省份，坐标或数据不可用时返回 `None`。
 pub(crate) fn province_at(btl: &Btl, bin: &Bin, grid: IVec2) -> Option<i16> {
-    btl.province_vec.get(scene_index(btl, bin, grid)?).copied()
+    btl.province_vec.get(scene_index_for(btl, bin, grid, btl.province_vec.len())?).copied()
 }
 
 /// 返回地块所属国家，坐标或数据不可用时返回 `None`。
 pub(crate) fn belong_at(btl: &Btl, bin: &Bin, grid: IVec2) -> Option<u8> {
-    btl.belong_vec.get(scene_index(btl, bin, grid)?).copied()
+    btl.belong_vec.get(scene_index_for(btl, bin, grid, btl.belong_vec.len())?).copied()
 }
 
 /// 返回地块是否为水域。
@@ -104,7 +104,12 @@ pub(crate) fn tile_field_value(btl: &Btl, bin: &Bin, grid: IVec2, field: usize) 
         9 => i32::from(topography.decoration_b_id),
         10 => i32::from(topography.decoration_b_x),
         11 => i32::from(topography.decoration_b_y),
-        12 => i32::from(*btl.province_vec.get(scene_index(btl, bin, grid)?)?),
+        12 => i32::from(*btl.province_vec.get(scene_index_for(
+            btl,
+            bin,
+            grid,
+            btl.province_vec.len(),
+        )?)?),
         13 => i32::from(belong_at(btl, bin, grid)?),
         _ => return None,
     })
@@ -148,7 +153,7 @@ pub(crate) fn set_tile_field(
             true
         }
         12 => {
-            let Some(index) = scene_index(btl, bin, grid) else {
+            let Some(index) = scene_index_for(btl, bin, grid, btl.province_vec.len()) else {
                 return false;
             };
             let Some(province) = btl.province_vec.get_mut(index) else {
@@ -159,7 +164,7 @@ pub(crate) fn set_tile_field(
             true
         }
         13 => {
-            let Some(index) = scene_index(btl, bin, grid) else {
+            let Some(index) = scene_index_for(btl, bin, grid, btl.belong_vec.len()) else {
                 return false;
             };
             let Some(belong) = btl.belong_vec.get_mut(index) else {
@@ -218,16 +223,26 @@ fn topography_index(btl: &Btl, bin: &Bin, grid: IVec2) -> Option<usize> {
 
 /// 返回网格坐标在场景数据中的行优先索引。
 ///
-/// 省份与归属数组可能按地图宽度或世界宽度排列，按数组长度选择对应的索引空间。
-fn scene_index(btl: &Btl, bin: &Bin, grid: IVec2) -> Option<usize> {
+/// 省份与归属数组可能按地图宽度、世界宽度或带 padding 的地图宽度排列，
+/// 按数组长度选择对应的索引空间。
+fn scene_index_for(btl: &Btl, bin: &Bin, grid: IVec2, length: usize) -> Option<usize> {
     let map = map_position(&btl.master, grid)?;
     let map_width = usize::try_from(btl.master.map_width).ok()?;
-    let map_count = map_width.checked_mul(usize::try_from(btl.master.map_height).ok()?)?;
+    let map_height = usize::try_from(btl.master.map_height).ok()?;
+    let world_width = usize::try_from(bin.info.width).ok()?;
+    let world_height = usize::try_from(bin.info.height).ok()?;
+    let map_count = map_width.checked_mul(map_height)?;
+    let world_count = world_width.checked_mul(world_height)?;
 
-    let (x, y, width) = if btl.province_vec.len() == map_count {
+    let (x, y, width) = if length == map_count {
+        (grid.x, grid.y, btl.master.map_width)
+    } else if length == world_count {
+        (map.x, map.y, bin.info.width)
+    } else if length >= map_count {
+        // 部分场景会在末尾附加少量 padding 记录，仍然使用地图空间。
         (grid.x, grid.y, btl.master.map_width)
     } else {
-        (map.x, map.y, bin.info.width)
+        return None;
     };
 
     Some(grid_to_index(
@@ -253,6 +268,7 @@ mod tests {
                 ..default()
             },
             topographies,
+            trailing: Vec::new(),
         }
     }
 
@@ -290,6 +306,20 @@ mod tests {
         assert_eq!(summary.grid, IVec2::new(1, 1));
         assert_eq!(summary.map, IVec2::new(1, 1));
         assert!(!summary.water);
+    }
+
+    #[test]
+    fn summary_uses_the_terrain_type_for_water() {
+        let mut bin = bin(WIDTH, 4, vec![Topography::default(); 16]);
+        bin.topographies[5] = Topography {
+            r#type: 1,
+            water: 0,
+            ..default()
+        };
+
+        let summary = tile_summary(&btl(WIDTH, 4), &bin, IVec2::new(1, 1)).unwrap();
+
+        assert!(summary.water);
     }
 
     #[test]

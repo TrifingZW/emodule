@@ -565,6 +565,9 @@ pub(crate) struct Army {
 
     /// ribbon3
     pub(crate) ribbon3: u16,
+
+    /// 尚未识别的尾部字节，保存时原样保留。
+    pub(crate) unknown: [u8; 4],
 }
 
 /// 陷阱数据。
@@ -580,7 +583,10 @@ pub(crate) struct Pitfall {
     pub(crate) trap_organization: i16,
 
     /// 陷阱血量
-    pub(crate) trap_health: i32,
+    pub(crate) trap_health: i16,
+
+    /// 尚未识别的字段
+    pub(crate) unknown: i16,
 
     /// empty
     pub(crate) empty: i16,
@@ -821,4 +827,28 @@ pub(crate) struct AirSupport {
 
     /// 回合
     pub(crate) round: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use bincode::config;
+
+    use super::*;
+
+    /// 返回结构体在固定长度编码下的字节数。
+    fn encoded_len<T: Encode>(value: &T) -> usize {
+        bincode::encode_to_vec(value, config::standard().with_fixed_int_encoding())
+            .expect("结构体应可编码")
+            .len()
+    }
+
+    #[test]
+    fn army_layout_matches_the_game_record_size() {
+        assert_eq!(encoded_len(&Army::default()), 64);
+    }
+
+    #[test]
+    fn pitfall_layout_matches_the_game_record_size() {
+        assert_eq!(encoded_len(&Pitfall::default()), 12);
+    }
 }

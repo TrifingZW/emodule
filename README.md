@@ -1,1 +1,95 @@
 # EModule
+
+世界征服者 4（WC4）地图编辑器，基于 Rust + Bevy 0.20。
+
+## Workspace
+
+编辑器不再内置游戏地图资源。启动后选择一个完整的 MOD 工作区：
+
+- 解包 APK 根目录：`<root>/assets/...`
+- 或直接选择 `assets` 目录：`<root>/stage/...`
+
+```text
+apk/
+└─ assets/
+   ├─ config/def_mapterrain.xml
+   ├─ config/def_map.xml
+   ├─ stage/*.btl
+   ├─ world.bin
+   ├─ terrain_hd.xml
+   ├─ terrain_hd.webp
+   ├─ plant_hd.xml / plant_hd.png
+   ├─ buildings_hd.xml / buildings_hd.webp
+   ├─ stringtable_cn.ini
+   ├─ map_land@2x.pkm
+   └─ map_sea@2x.pkm
+```
+
+必需资源：
+
+- `config/def_mapterrain.xml`
+- 至少一个 `stage/*.btl`
+- 一组可用的地形图集（`terrain_hd.xml` 优先，其次 `terrain.xml`）
+- 每个场景使用的地图文件（由 `def_map.xml` 指向，或回退到 `world.bin`）
+
+可选资源：
+
+- `plant_hd.xml`、`buildings_hd.xml`：缺失时分别丢失植被或城市精灵
+- `stringtable_<lang>.ini`：城市名；支持 UTF-8/GB18030 与 BOM
+- `map_land.png` / `map_sea.png`：编辑器底图覆盖
+- 游戏原版 PKM 底图：`map_land@2x.pkm`、`map_sea@2x.pkm` 会直接解码
+
+编辑器自身资源位于 `assets/editor`，包括 UI 字体、编辑器着色器、回退底图与光标；这些资源不会从 MOD 读取。发布时需将 `assets/editor` 放在可执行文件旁；`cargo run` 会从项目根目录读取。
+
+## 运行
+
+```sh
+cargo run --features dev
+cargo run --features dev -- "D:/WorkSpace/apk"
+cargo run --features dev -- "D:/WorkSpace/apk" stage/conquest5.btl
+```
+
+快捷键：
+
+- `Ctrl+O`：打开 Workspace
+- `Ctrl+Shift+O`：打开场景浏览器
+- `Ctrl+S`：保存当前场景
+- `Ctrl+W`：关闭 Workspace
+- `F5`：重新加载当前场景
+- `PageUp` / `PageDown`：切换到上一个/下一个受支持场景
+
+也可以把解包 APK 目录或 `assets` 目录拖入窗口。
+
+## 读取与保存
+
+- 所有游戏文件通过同一个 Workspace 文件访问入口读取。
+- 场景数据来自 `stage/*.btl`；地形数据来自场景内嵌地形或 `def_map.xml` 指向的地图文件（通常 `world.bin`）。
+- 当前场景文件在外部被修改时会自动重载；若存在未保存修改，则只提示，不会覆盖。
+- 保存前会验证原始二进制能被无损重新编码，并保留未识别的尾部数据。
+- 保存采用临时文件 + 原子替换，并检查文件是否被外部程序修改。
+- 地形编辑通常写回共享地图文件；地图序号为 0 的场景写回场景内嵌地形。省份、归属、城市、军队等编辑写回场景文件。
+- 文件格式无法无损写回时，相关字段会自动禁用编辑并标记为只读。
+
+## 兼容性说明
+
+- 真实 MOD 的图集 XML 允许 `<Texture/>` + `<Images/>` 多顶层元素。
+- `def_mapterrain.xml` 支持单文件 UTF-8 与 GB18030 混合编码。
+- 地形 tile 可以没有 `image`（基础平原/海洋）。
+- 支持 `terrain_hd` / `terrain` 等 HD/SD 图集回退与 `.png`/`.webp` 纹理扩展名探测。
+- PKM 底图按 ETC1 解码；不支持的 PKM 格式会回退到编辑器底图。
+- 地图序号为 0 的场景（event、generalstage、warzone 等）使用 `.btl` 内嵌地形；其余场景使用 `def_map.xml` 指向的地图文件（通常 `world.bin`）。
+- 城市与军队坐标会按场景范围校验；布局不匹配的旧版场景会被拒绝加载，避免保存时写坏原始数据。
+- 使用编辑器尚未识别的旧版布局的 `.btl` 会在场景浏览器中标记为“旧格式暂不支持”，不会破坏当前场景。
+- 游戏位图字体、战术地图、JSON 全局数据编辑不在当前范围内。
+- 自动变化监视仅覆盖当前场景与地图文件；图集/配置修改请使用“重新加载工作区”。
+- 不支持直接打开 `.apk` 压缩包，也不支持“原版 + 部分补丁”叠加工作区；请选择完整解包目录。
+
+## 设置
+
+最近工作区、上次场景、语言与图集画质保存在用户配置目录：
+
+```text
+%APPDATA%/TrifingZW/emodule/config/settings.toml
+```
+
+设置使用原子写入；损坏的配置会备份后重置。编辑器不会向 MOD 目录写入会话元数据。

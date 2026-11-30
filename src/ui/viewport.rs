@@ -63,6 +63,8 @@ pub(super) fn viewport() -> impl Scene {
             Children [
                 @label_dim("MMB drag to pan / wheel to zoom")
             ]
+            --
+            @super::workspace::welcome_overlay()
         ]
     }
 }

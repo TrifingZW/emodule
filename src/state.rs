@@ -6,6 +6,8 @@ use bevy::{
     ui_widgets::{Activate, ValueChange},
 };
 
+use crate::wc4::StageDocument;
+
 /// 视口工具栏中选中的编辑工具。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Tool {
@@ -98,6 +100,15 @@ impl EditorState {
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SelectedTile(Option<IVec2>);
 
+/// 检查器内容待刷新标记。
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub(crate) struct DetailsDirty(pub(crate) bool);
+
+/// 判断检查器是否需要刷新。
+pub(crate) fn details_dirty(dirty: Res<DetailsDirty>) -> bool {
+    dirty.0
+}
+
 impl SelectedTile {
     /// 创建选中指定地块的状态。
     pub(crate) const fn at(tile: IVec2) -> Self {
@@ -107,6 +118,21 @@ impl SelectedTile {
     /// 返回选中的网格坐标，未选中时返回 `None`。
     pub(crate) const fn get(self) -> Option<IVec2> {
         self.0
+    }
+}
+
+/// 在选中地块或场景文档变化时推动检查器刷新。
+pub(crate) fn sync_details_revision(
+    selected: Res<SelectedTile>,
+    document: Option<Res<StageDocument>>,
+    mut last_epoch: Local<Option<u64>>,
+    mut dirty: ResMut<DetailsDirty>,
+) {
+    let epoch = document.as_deref().map(|document| document.epoch);
+
+    if selected.is_changed() || *last_epoch != epoch {
+        *last_epoch = epoch;
+        dirty.0 = true;
     }
 }
 

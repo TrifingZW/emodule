@@ -12,14 +12,19 @@ use bevy::{
         tokens,
     },
     prelude::*,
-    ui_widgets::Activate,
 };
 
 use crate::{
     camera::reset_camera,
     ui::{
         BORDER_WIDTH, CONTROL_GAP, SPACE_MD,
-        dialogs::{show_about, spawn_quit_dialog},
+        dialogs::show_about,
+        workspace::{
+            request_close_workspace, request_language_dialog, request_open_recent,
+            request_open_stage_browser, request_open_workspace, request_quality_dialog,
+            request_quit, request_reload_stage, request_reload_workspace, request_report,
+            request_save,
+        },
     },
 };
 
@@ -37,7 +42,6 @@ pub(super) fn menu_bar() -> impl Scene {
         ThemeBackgroundColor(tokens::PANE_HEADER_BG)
         ThemeBorderColor(tokens::PANE_HEADER_BORDER)
         Children [
-            // 每个菜单只拥有一个弹出层，因此各菜单需要独立容器。
             @FeathersMenu
             Children [
                 @FeathersMenuButton {
@@ -47,26 +51,77 @@ pub(super) fn menu_bar() -> impl Scene {
                 @FeathersMenuPopup
                 Children [
                     @FeathersMenuItem {
-                        @caption: bsn! { @caption("新建") }
+                        @caption: bsn! { @caption("打开 MOD 工作区…") }
                     }
-                    on(new_map)
+                    on(request_open_workspace)
                     --
                     @FeathersMenuItem {
-                        @caption: bsn! { @caption("打开...") }
+                        @caption: bsn! { @caption("打开场景…") }
                     }
-                    on(open_map)
+                    on(request_open_stage_browser)
                     --
                     @FeathersMenuItem {
-                        @caption: bsn! { @caption("保存") }
+                        @caption: bsn! { @caption("最近工作区…") }
                     }
-                    on(save_map)
+                    on(request_open_recent)
                     --
                     @FeathersMenuDivider
                     --
                     @FeathersMenuItem {
+                        @caption: bsn! { @caption("保存") }
+                    }
+                    on(request_save)
+                    --
+                    @FeathersMenuDivider
+                    --
+                    @FeathersMenuItem {
+                        @caption: bsn! { @caption("关闭工作区") }
+                    }
+                    on(request_close_workspace)
+                    --
+                    @FeathersMenuItem {
                         @caption: bsn! { @caption("退出") }
                     }
-                    on(spawn_quit_dialog)
+                    on(request_quit)
+                ]
+            ]
+            --
+            @FeathersMenu
+            Children [
+                @FeathersMenuButton {
+                    @caption: bsn! { @caption("工作区") }
+                }
+                --
+                @FeathersMenuPopup
+                Children [
+                    @FeathersMenuItem {
+                        @caption: bsn! { @caption("重新加载场景") }
+                    }
+                    on(request_reload_stage)
+                    --
+                    @FeathersMenuItem {
+                        @caption: bsn! { @caption("重新加载工作区") }
+                    }
+                    on(request_reload_workspace)
+                    --
+                    @FeathersMenuDivider
+                    --
+                    @FeathersMenuItem {
+                        @caption: bsn! { @caption("文本语言…") }
+                    }
+                    on(request_language_dialog)
+                    --
+                    @FeathersMenuItem {
+                        @caption: bsn! { @caption("资源画质…") }
+                    }
+                    on(request_quality_dialog)
+                    --
+                    @FeathersMenuDivider
+                    --
+                    @FeathersMenuItem {
+                        @caption: bsn! { @caption("资源报告") }
+                    }
+                    on(request_report)
                 ]
             ]
             --
@@ -79,7 +134,7 @@ pub(super) fn menu_bar() -> impl Scene {
                 @FeathersMenuPopup
                 Children [
                     @FeathersMenuItem {
-                        @caption: bsn! { @caption("重置视角") }
+                        @caption: bsn! { @caption("取景到当前地图") }
                     }
                     on(reset_camera)
                 ]
@@ -103,19 +158,4 @@ pub(super) fn menu_bar() -> impl Scene {
             @flex_spacer()
         ]
     }
-}
-
-/// 处理 `File > New` 动作。
-fn new_map(_: On<Activate>) {
-    info!("New map");
-}
-
-/// 处理 `File > Open...` 动作。
-fn open_map(_: On<Activate>) {
-    info!("Open map");
-}
-
-/// 处理 `File > Save` 动作。
-fn save_map(_: On<Activate>) {
-    info!("Save map");
 }

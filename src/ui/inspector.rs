@@ -20,10 +20,13 @@ use bevy::{
 
 use bevy::input_focus::InputFocus;
 
-use crate::state::SelectedTile;
 use crate::wc4::{
-    Attachment, Bin, Btl, DirtyTiles, TileSummary, attachments_at, field_names, field_value,
-    set_field_value, set_tile_field, tile_field_names, tile_field_value, tile_summary,
+    Attachment, DirtyTiles, StageDocument, TileOwners, TileSummary, attachments_at, field_names,
+    field_value, set_field_value, set_tile_field, tile_field_names, tile_field_value, tile_summary,
+};
+use crate::{
+    state::{DetailsDirty, SelectedTile},
+    workspace::{StagePhase, WorkspacePhase},
 };
 
 use super::{BORDER_WIDTH, INSPECTOR_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM};
@@ -96,6 +99,8 @@ pub(crate) struct TileField {
     grid: IVec2,
     /// 字段下标。
     field: usize,
+    /// 所属场景代际。
+    epoch: u64,
 }
 
 /// 绑定到依附对象字段的输入框。
@@ -107,6 +112,8 @@ pub(crate) struct AttachmentField {
     attachment: Attachment,
     /// 字段下标。
     field: usize,
+    /// 所属场景代际。
+    epoch: u64,
 }
 
 /// 构建检查器面板。
@@ -311,36 +318,37 @@ pub(crate) fn pointer_released(buttons: Res<ButtonInput<MouseButton>>) -> bool {
 }
 
 /// 根据选中地块重建地块信息与依附对象分组。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_tile_details(
     selected: Res<SelectedTile>,
-    btl: Option<Res<Btl>>,
-    bin: Option<Res<Bin>>,
+    document: Option<Res<StageDocument>>,
     tile_group: Query<(Entity, &GroupCollapseState), With<TileGroup>>,
     details: Query<Entity, With<TileDetails>>,
     groups: Query<(Entity, &GroupCollapseState), With<AttachmentGroups>>,
     mut focus: ResMut<InputFocus>,
+    mut details_dirty: ResMut<DetailsDirty>,
     mut commands: Commands,
 ) {
+    details_dirty.0 = false;
     let (Ok((tile_group, tile_state)), Ok((groups, group_state))) =
         (tile_group.single(), groups.single())
     else {
         return;
     };
 
-    // 面板即将重建，先释放输入焦点，避免焦点系统在后续阶段引用将被销毁的控件。
     if focus.get().is_some() {
         focus.clear();
     }
 
     let grid = selected.get();
-    let (summary, attachments) = match (btl.as_deref(), bin.as_deref(), grid) {
-        (Some(btl), Some(bin), Some(grid)) => {
-            (tile_summary(btl, bin, grid), attachments_at(btl, bin, grid))
-        }
+    let (summary, attachments) = match (document.as_deref(), grid) {
+        (Some(document), Some(grid)) => (
+            tile_summary(&document.btl, &document.bin, grid),
+            attachments_at(&document.btl, &document.bin, grid),
+        ),
         _ => (None, Vec::new()),
     };
 
-    // 分组外壳只在首次构建，之后仅重建主体内容，避免整块 UI 重建造成闪烁。
     let details = match details.single() {
         Ok(body) => body,
         Err(_) => {
@@ -356,8 +364,8 @@ pub(crate) fn update_tile_details(
         }
     };
 
-    rebuild_details(&mut commands, details, summary.as_ref(), btl.as_deref(), bin.as_deref());
-    rebuild_groups(&mut commands, groups, group_state, grid, btl.as_deref(), &attachments);
+    rebuild_details(&mut commands, details, summary.as_ref(), document.as_deref());
+    rebuild_groups(&mut commands, groups, group_state, grid, document.as_deref(), &attachments);
 }
 
 /// 切换分组主体的显示状态，并持久化折叠状态。
@@ -409,19 +417,26 @@ fn toggle_group(
 fn on_tile_field(
     change: On<ValueChange<i32>>,
     fields: Query<&TileField>,
-    btl: Option<ResMut<Btl>>,
-    bin: Option<ResMut<Bin>>,
+    stage_phase: Res<StagePhase>,
+    workspace_phase: Res<WorkspacePhase>,
+    document: Option<ResMut<StageDocument>>,
     mut dirty: ResMut<DirtyTiles>,
     mut commands: Commands,
 ) {
+    if *stage_phase == StagePhase::Preparing || *workspace_phase != WorkspacePhase::Ready {
+        return;
+    }
     let Ok(field) = fields.get(change.event_target()) else {
         return;
     };
-    let (Some(mut btl), Some(mut bin)) = (btl, bin) else {
+    let Some(mut document) = document else {
         return;
     };
+    if document.epoch != field.epoch {
+        return;
+    }
 
-    let stored = apply_tile_field(&mut btl, &mut bin, &mut dirty, field, change.value);
+    let stored = apply_tile_field(&mut document, &mut dirty, field, change.value);
     sync_input(&mut commands, change.event_target(), stored);
 }
 
@@ -429,18 +444,26 @@ fn on_tile_field(
 fn on_attachment_field(
     change: On<ValueChange<i32>>,
     fields: Query<&AttachmentField>,
-    btl: Option<ResMut<Btl>>,
+    stage_phase: Res<StagePhase>,
+    workspace_phase: Res<WorkspacePhase>,
+    document: Option<ResMut<StageDocument>>,
     mut dirty: ResMut<DirtyTiles>,
     mut commands: Commands,
 ) {
+    if *stage_phase == StagePhase::Preparing || *workspace_phase != WorkspacePhase::Ready {
+        return;
+    }
     let Ok(field) = fields.get(change.event_target()) else {
         return;
     };
-    let Some(mut btl) = btl else {
+    let Some(mut document) = document else {
         return;
     };
+    if document.epoch != field.epoch {
+        return;
+    }
 
-    let stored = apply_attachment_field(&mut btl, &mut dirty, field, change.value);
+    let stored = apply_attachment_field(&mut document, &mut dirty, field, change.value);
     sync_input(&mut commands, change.event_target(), stored);
 }
 
@@ -449,11 +472,15 @@ pub(crate) fn write_fields_from_text(
     changed: Query<(&EditableText, &ChildOf), Changed<EditableText>>,
     tile_fields: Query<&TileField>,
     attachment_fields: Query<&AttachmentField>,
-    btl: Option<ResMut<Btl>>,
-    bin: Option<ResMut<Bin>>,
+    stage_phase: Res<StagePhase>,
+    workspace_phase: Res<WorkspacePhase>,
+    document: Option<ResMut<StageDocument>>,
     mut dirty: ResMut<DirtyTiles>,
 ) {
-    let (Some(mut btl), Some(mut bin)) = (btl, bin) else {
+    if *stage_phase == StagePhase::Preparing || *workspace_phase != WorkspacePhase::Ready {
+        return;
+    }
+    let Some(mut document) = document else {
         return;
     };
 
@@ -464,30 +491,46 @@ pub(crate) fn write_fields_from_text(
         };
         let root = child_of.parent();
 
-        if let Ok(field) = tile_fields.get(root) {
-            apply_tile_field(&mut btl, &mut bin, &mut dirty, field, value);
-        } else if let Ok(field) = attachment_fields.get(root) {
-            apply_attachment_field(&mut btl, &mut dirty, field, value);
+        if let Ok(field) = tile_fields.get(root)
+            && field.epoch == document.epoch
+        {
+            apply_tile_field(&mut document, &mut dirty, field, value);
+        } else if let Ok(field) = attachment_fields.get(root)
+            && field.epoch == document.epoch
+        {
+            apply_attachment_field(&mut document, &mut dirty, field, value);
         }
     }
 }
 
 /// 写入地块字段，返回实际存储值。
 fn apply_tile_field(
-    btl: &mut Btl,
-    bin: &mut Bin,
+    document: &mut StageDocument,
     dirty: &mut DirtyTiles,
     field: &TileField,
     value: i32,
 ) -> Option<i32> {
-    let before = tile_field_value(btl, bin, field.grid, field.field);
-    if !set_tile_field(btl, bin, field.grid, field.field, value) {
+    let before = tile_field_value(&document.btl, &document.bin, field.grid, field.field);
+    let owners_before =
+        (field.field >= 12).then(|| TileOwners::resolve(&document.btl, &document.bin));
+    if !set_tile_field(&mut document.btl, &mut document.bin, field.grid, field.field, value) {
         return None;
     }
 
-    let stored = tile_field_value(btl, bin, field.grid, field.field);
+    let stored = tile_field_value(&document.btl, &document.bin, field.grid, field.field);
     if stored != before {
         dirty.mark(field.grid);
+        if field.field < 12 {
+            document.mark_bin_dirty();
+        } else {
+            if let Some(owners_before) = owners_before {
+                let owners_after = TileOwners::resolve(&document.btl, &document.bin);
+                for grid in owners_before.changed(&owners_after) {
+                    dirty.mark(grid);
+                }
+            }
+            document.mark_btl_dirty();
+        }
     }
 
     stored
@@ -495,19 +538,20 @@ fn apply_tile_field(
 
 /// 写入依附字段，返回实际存储值。
 fn apply_attachment_field(
-    btl: &mut Btl,
+    document: &mut StageDocument,
     dirty: &mut DirtyTiles,
     field: &AttachmentField,
     value: i32,
 ) -> Option<i32> {
-    let before = field_value(btl, field.attachment, field.field);
-    if !set_field_value(btl, field.attachment, field.field, value) {
+    let before = field_value(&document.btl, field.attachment, field.field);
+    if !set_field_value(&mut document.btl, field.attachment, field.field, value) {
         return None;
     }
 
-    let stored = field_value(btl, field.attachment, field.field);
+    let stored = field_value(&document.btl, field.attachment, field.field);
     if stored != before {
         dirty.mark(field.grid);
+        document.mark_btl_dirty();
     }
 
     stored
@@ -527,8 +571,7 @@ fn rebuild_details(
     commands: &mut Commands,
     body: Entity,
     summary: Option<&TileSummary>,
-    btl: Option<&Btl>,
-    bin: Option<&Bin>,
+    document: Option<&StageDocument>,
 ) {
     commands.entity(body).despawn_related::<Children>();
 
@@ -544,19 +587,39 @@ fn rebuild_details(
         .map(|(index, (label, value))| spawn_detail_row(commands, label, value, index % 2 == 1))
         .collect::<Vec<_>>();
 
-    if let (Some(btl), Some(bin)) = (btl, bin) {
+    if let Some(document) = document {
+        let btl = &document.btl;
+        let bin = &document.bin;
+
         for (field, name) in tile_field_names().iter().enumerate() {
             let Some(value) = tile_field_value(btl, bin, summary.grid, field) else {
                 continue;
             };
+            let editable = if field < 12 {
+                document.bin_saveable
+            } else {
+                document.btl_saveable
+            };
 
             let striped = rows.len() % 2 == 1;
-            let (row, input) = spawn_field_row(commands, name, tile_input(value), striped);
-            commands.entity(input).try_insert(TileField {
-                grid: summary.grid,
-                field,
-            });
+            let row = if editable {
+                let (row, input) = spawn_field_row(commands, name, tile_input(value), striped);
+                commands.entity(input).try_insert(TileField {
+                    grid: summary.grid,
+                    field,
+                    epoch: document.epoch,
+                });
+                row
+            } else {
+                spawn_detail_row(commands, name, value.to_string(), striped)
+            };
             rows.push(row);
+        }
+
+        if !document.bin_saveable || !document.btl_saveable {
+            rows.push(
+                commands.spawn_scene(placeholder_label("部分字段只读: 文件无法无损写回")).id(),
+            );
         }
     }
 
@@ -569,12 +632,12 @@ fn rebuild_groups(
     container: Entity,
     collapse: &GroupCollapseState,
     grid: Option<IVec2>,
-    btl: Option<&Btl>,
+    document: Option<&StageDocument>,
     attachments: &[Attachment],
 ) {
     commands.entity(container).despawn_related::<Children>();
 
-    let (Some(grid), Some(btl)) = (grid, btl) else {
+    let (Some(grid), Some(document)) = (grid, document) else {
         return;
     };
 
@@ -589,7 +652,9 @@ fn rebuild_groups(
         .map(|&attachment| {
             let title = format!("{} #{}", attachment.kind.label(), attachment.ordinal());
             let collapsed = collapse.is_collapsed(&title);
-            spawn_attachment_group(commands, container, title, collapsed, btl, grid, attachment)
+            spawn_attachment_group(
+                commands, container, title, collapsed, document, grid, attachment,
+            )
         })
         .collect::<Vec<_>>();
 
@@ -602,12 +667,12 @@ fn spawn_attachment_group(
     owner: Entity,
     title: String,
     collapsed: bool,
-    btl: &Btl,
+    document: &StageDocument,
     grid: IVec2,
     attachment: Attachment,
 ) -> Entity {
     let (group, body) = spawn_field_group(commands, owner, title, collapsed);
-
+    let btl = &document.btl;
     let mut rows = Vec::new();
 
     for (field, name) in field_names(attachment.kind).iter().enumerate() {
@@ -616,12 +681,18 @@ fn spawn_attachment_group(
         };
 
         let striped = rows.len() % 2 == 1;
-        let (row, input) = spawn_field_row(commands, name, attachment_input(value), striped);
-        commands.entity(input).try_insert(AttachmentField {
-            grid,
-            attachment,
-            field,
-        });
+        let row = if document.btl_saveable {
+            let (row, input) = spawn_field_row(commands, name, attachment_input(value), striped);
+            commands.entity(input).try_insert(AttachmentField {
+                grid,
+                attachment,
+                field,
+                epoch: document.epoch,
+            });
+            row
+        } else {
+            spawn_detail_row(commands, name, value.to_string(), striped)
+        };
         rows.push(row);
     }
 

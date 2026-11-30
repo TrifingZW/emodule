@@ -69,6 +69,24 @@ impl TileOwners {
         self.owners.iter().filter(|owner| owner.is_some()).count()
     }
 
+    /// 返回两份归属表中归属发生变化的地块。
+    pub(crate) fn changed(&self, other: &Self) -> Vec<IVec2> {
+        if self.extent != other.extent {
+            return Vec::new();
+        }
+
+        let width = self.extent.x as usize;
+        self.owners
+            .iter()
+            .zip(&other.owners)
+            .enumerate()
+            .filter_map(|(index, (before, after))| {
+                (before != after)
+                    .then_some(IVec2::new((index % width) as i32, (index / width) as i32))
+            })
+            .collect()
+    }
+
     /// 返回网格坐标在归属表中的行优先下标。
     fn index(&self, grid: IVec2) -> Option<usize> {
         let x = u32::try_from(grid.x).ok().filter(|x| *x < self.extent.x)?;
@@ -183,6 +201,7 @@ mod tests {
                     ..default()
                 },
                 topographies: vec![Topography::default(); COLUMNS as usize],
+                trailing: Vec::new(),
             },
         )
     }

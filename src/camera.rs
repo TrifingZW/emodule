@@ -11,6 +11,8 @@ use bevy::{
     ui_widgets::Activate,
 };
 
+use crate::wc4::{StageDocument, render::fit_camera};
+
 /// 标记负责渲染地图的相机。
 #[derive(Component, Clone, Default)]
 #[require(CameraZoom)]
@@ -23,7 +25,7 @@ pub(crate) struct MapViewport;
 /// 相机缩放缓动的目标值。
 #[derive(Component, Clone)]
 pub(crate) struct CameraZoom {
-    target: f32,
+    pub(crate) target: f32,
 }
 
 impl Default for CameraZoom {
@@ -35,10 +37,10 @@ impl Default for CameraZoom {
 }
 
 /// 最低正交缩放值，对应最近的缩放级别。
-const MIN_ZOOM: f32 = 0.1;
+pub(crate) const MIN_ZOOM: f32 = 0.1;
 
 /// 最高正交缩放值，对应最远的缩放级别。
-const MAX_ZOOM: f32 = 10.0;
+pub(crate) const MAX_ZOOM: f32 = 64.0;
 
 /// 默认正交缩放值。
 const DEFAULT_ZOOM: f32 = 1.0;
@@ -55,12 +57,14 @@ const ZOOM_SMOOTHING: f32 = 15.0;
 /// 缩放与目标的差值低于该阈值时直接对齐，避免无意义的持续更新。
 const ZOOM_SNAP_EPSILON: f32 = 1e-4;
 
-/// 按住鼠标中键拖拽时平移地图相机。
+/// 按住鼠标中键或右键拖拽时平移地图相机。
 pub(crate) fn pan_camera(
     drag: On<PointerDrag>,
     camera: Single<(&mut Transform, &mut Projection), With<MapCamera>>,
 ) {
-    if drag.button != PointerButton::Secondary || !drag.delta.is_finite() {
+    if !matches!(drag.button, PointerButton::Middle | PointerButton::Secondary)
+        || !drag.delta.is_finite()
+    {
         return;
     }
 
@@ -131,15 +135,29 @@ pub(crate) fn smooth_zoom(
 /// 恢复地图相机的位置与缩放。
 pub(crate) fn reset_camera(
     _: On<Activate>,
+    document: Option<Res<StageDocument>>,
+    window: Single<&Window>,
+    viewport: Single<(&ComputedNode, &UiGlobalTransform), With<MapViewport>>,
     camera: Single<(&mut Transform, &mut Projection, &mut CameraZoom), With<MapCamera>>,
 ) {
     let (mut transform, mut projection, mut zoom) = camera.into_inner();
-    transform.translation = Vec3::ZERO;
-    zoom.target = DEFAULT_ZOOM;
+    let Some(document) = document else {
+        transform.translation = Vec3::ZERO;
+        zoom.target = DEFAULT_ZOOM;
 
-    if let Projection::Orthographic(orthographic) = &mut *projection {
-        orthographic.scale = DEFAULT_ZOOM;
-    }
+        if let Projection::Orthographic(orthographic) = &mut *projection {
+            orthographic.scale = DEFAULT_ZOOM;
+        }
+        return;
+    };
+
+    let (computed, ui_transform) = viewport.into_inner();
+    fit_camera(
+        &document,
+        (&mut transform, &mut projection, &mut zoom),
+        window.into_inner(),
+        (computed, ui_transform),
+    );
 }
 
 /// 将滚轮增量转换为缩放量。

@@ -318,13 +318,13 @@ mod army {
 
 mod pitfall {
     use super::*;
-    use crate::wc4::numeric::{clamp_i16, clamp_i32};
+    use crate::wc4::numeric::clamp_i16;
 
     numeric_fields! {
         pitfall_vec,
         0 => "Affiliated Legion": affiliated_legion as clamp_i16,
         1 => "Trap Organization": trap_organization as clamp_i16,
-        2 => "Trap Health": trap_health as clamp_i32,
+        2 => "Trap Health": trap_health as clamp_i16,
     }
 }
 
@@ -407,6 +407,7 @@ mod tests {
                 ..default()
             },
             topographies: vec![Topography::default(); count],
+            trailing: Vec::new(),
         }
     }
 

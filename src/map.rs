@@ -14,8 +14,8 @@ use crate::{
     camera::MapCamera,
     state::EditorState,
     wc4::{
-        Bin, Btl, INNER_RADIUS, OUTER_RADIUS, TileOwners, Z_COUNTRY_BOUNDARIES, Z_GRID,
-        Z_PROVINCE_BOUNDARIES, grid_to_world, province_at, water_at,
+        Bin, Btl, INNER_RADIUS, OUTER_RADIUS, StageDocument, TileOwners, Z_COUNTRY_BOUNDARIES,
+        Z_GRID, Z_PROVINCE_BOUNDARIES, grid_to_world, province_at, water_at,
     },
 };
 
@@ -153,7 +153,7 @@ pub(crate) struct CountryOverlayState {
 /// 管理网格覆盖层的生成、线宽与可见性。
 fn draw_grid(
     state: Res<EditorState>,
-    btl: Option<Res<Btl>>,
+    document: Option<Res<StageDocument>>,
     camera: Single<&Projection, With<MapCamera>>,
     mut overlay: Query<(Entity, &mut Visibility, Option<&mut GridOverlayState>), With<GridOverlay>>,
     mut commands: Commands,
@@ -179,11 +179,12 @@ fn draw_grid(
             return;
         }
 
-        let Some(btl) = btl else {
+        let Some(document) = document.as_deref() else {
+            *visibility = Visibility::Hidden;
             return;
         };
-        let columns = btl.master.map_width;
-        let rows = btl.master.map_height;
+        let columns = document.btl.master.map_width;
+        let rows = document.btl.master.map_height;
         if columns <= 0 || rows <= 0 {
             return;
         }
@@ -220,12 +221,17 @@ fn draw_grid(
         return;
     }
 
-    let Some(btl) = btl else {
+    let Some(document) = document.as_deref() else {
         return;
     };
-    let columns = btl.master.map_width;
-    let rows = btl.master.map_height;
+    let columns = document.btl.master.map_width;
+    let rows = document.btl.master.map_height;
     if columns <= 0 || rows <= 0 {
+        return;
+    }
+
+    if !overlay.is_empty() {
+        warn!("检测到重复的网格覆盖层根节点，已跳过生成");
         return;
     }
 
@@ -248,8 +254,7 @@ fn draw_grid(
 /// 管理省界覆盖层的生成、更新、线宽与可见性。
 fn draw_province_boundaries(
     state: Res<EditorState>,
-    btl: Option<Res<Btl>>,
-    bin: Option<Res<Bin>>,
+    document: Option<Res<StageDocument>>,
     camera: Single<&Projection, With<MapCamera>>,
     mut overlay: Query<
         (Entity, &mut Visibility, Option<&mut ProvinceOverlayState>),
@@ -270,8 +275,7 @@ fn draw_province_boundaries(
     } else {
         Visibility::Hidden
     };
-    let data_changed = btl.as_ref().is_some_and(|btl| btl.is_changed())
-        || bin.as_ref().is_some_and(|bin| bin.is_changed());
+    let data_changed = document.as_ref().is_some_and(|document| document.is_changed());
 
     if let Ok((root, mut visibility, overlay_state)) = overlay.single_mut() {
         let was_visible = *visibility == Visibility::Visible;
@@ -281,11 +285,14 @@ fn draw_province_boundaries(
             return;
         }
 
-        let Some((btl, bin)) = btl.as_ref().zip(bin.as_ref()) else {
+        let Some(document) = document.as_deref() else {
+            *visibility = Visibility::Hidden;
             return;
         };
+        let btl = &document.btl;
+        let bin = &document.bin;
 
-        let width_changed = overlay_state.as_ref().map_or(true, |overlay| {
+        let width_changed = overlay_state.as_ref().is_none_or(|overlay| {
             overlay.fixed_width != fixed || (fixed && needs_rebuild(overlay.built_scale, scale))
         });
         if was_visible && !data_changed && !width_changed {
@@ -331,9 +338,16 @@ fn draw_province_boundaries(
         return;
     }
 
-    let Some((btl, bin)) = btl.as_ref().zip(bin.as_ref()) else {
+    let Some(document) = document.as_deref() else {
         return;
     };
+    let btl = &document.btl;
+    let bin = &document.bin;
+
+    if !overlay.is_empty() {
+        warn!("检测到重复的省界覆盖层根节点，已跳过生成");
+        return;
+    }
 
     let root = commands
         .spawn((
@@ -358,8 +372,7 @@ fn draw_province_boundaries(
 /// 管理国界覆盖层的生成、更新、线宽与可见性。
 fn draw_country_boundaries(
     state: Res<EditorState>,
-    btl: Option<Res<Btl>>,
-    bin: Option<Res<Bin>>,
+    document: Option<Res<StageDocument>>,
     camera: Single<&Projection, With<MapCamera>>,
     mut overlay: Query<
         (Entity, &mut Visibility, Option<&mut CountryOverlayState>),
@@ -380,8 +393,7 @@ fn draw_country_boundaries(
     } else {
         Visibility::Hidden
     };
-    let data_changed = btl.as_ref().is_some_and(|btl| btl.is_changed())
-        || bin.as_ref().is_some_and(|bin| bin.is_changed());
+    let data_changed = document.as_ref().is_some_and(|document| document.is_changed());
 
     if let Ok((root, mut visibility, overlay_state)) = overlay.single_mut() {
         let was_visible = *visibility == Visibility::Visible;
@@ -391,11 +403,14 @@ fn draw_country_boundaries(
             return;
         }
 
-        let Some((btl, bin)) = btl.as_ref().zip(bin.as_ref()) else {
+        let Some(document) = document.as_deref() else {
+            *visibility = Visibility::Hidden;
             return;
         };
+        let btl = &document.btl;
+        let bin = &document.bin;
 
-        let width_changed = overlay_state.as_ref().map_or(true, |overlay| {
+        let width_changed = overlay_state.as_ref().is_none_or(|overlay| {
             overlay.fixed_width != fixed || (fixed && needs_rebuild(overlay.built_scale, scale))
         });
         if was_visible && !data_changed && !width_changed {
@@ -436,9 +451,16 @@ fn draw_country_boundaries(
         return;
     }
 
-    let Some((btl, bin)) = btl.as_ref().zip(bin.as_ref()) else {
+    let Some(document) = document.as_deref() else {
         return;
     };
+    let btl = &document.btl;
+    let bin = &document.bin;
+
+    if !overlay.is_empty() {
+        warn!("检测到重复的国界覆盖层根节点，已跳过生成");
+        return;
+    }
 
     let root = commands
         .spawn((
@@ -461,6 +483,7 @@ fn draw_country_boundaries(
 }
 
 /// 构建网格覆盖层的全部子实体。
+#[allow(clippy::too_many_arguments)]
 fn spawn_grid_children(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -524,6 +547,7 @@ fn spawn_grid_children(
 }
 
 /// 构建省界覆盖层的子实体。
+#[allow(clippy::too_many_arguments)]
 fn spawn_province_child(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -559,6 +583,7 @@ fn spawn_province_child(
 }
 
 /// 构建国界覆盖层的子实体。
+#[allow(clippy::too_many_arguments)]
 fn spawn_country_child(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,

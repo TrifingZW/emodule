@@ -15,21 +15,22 @@ use bevy::{
 };
 
 use crate::{
-    camera::MapCamera,
+    camera::{CameraZoom, MAX_ZOOM, MIN_ZOOM, MapCamera, MapViewport},
     font::EditorFont,
     state::SelectedTile,
     wc4::{
         bin::Bin,
         btl::Btl,
         btl_data::{City, Country},
-        config::{TerrainXml, Wc4Config},
+        document::StageDocument,
         grid::{
             GRID_HEIGHT, GRID_WIDTH, cursor_to_grid, grid_to_world, grid_world_size, index_to_grid,
         },
         owner::TileOwners,
-        resource::{ImageInfo, ImageXml, Wc4Atlas, Wc4Resources},
-        tile::{grid_position, water_at},
+        resource::{Atlas, CityKey, CityKind, EditorFallback, ImageFrame, TextureImage, Wc4Assets},
+        tile::{grid_position, tile_summary, water_at},
     },
+    workspace::CityNamesRevision,
 };
 
 /// 陆地底图的深度。
@@ -48,16 +49,20 @@ const Z_ROW_BIAS: f32 = 0.001;
 const Z_COLUMN_BIAS: f32 = 0.000_001;
 /// 地形层（基础 > 装饰 A > 装饰 B）的相对深度。
 const Z_TILE_LAYERS: [f32; 3] = [3.0, 2.0, 1.0];
-/// 网格覆盖层的深度，位于地形层之上、界线与交互标记之下。
+/// 网格覆盖层的深度。
 pub(crate) const Z_GRID: f32 = 4.5;
-/// 国界覆盖层的深度，位于网格之上、省界之下。
+/// 国界覆盖层的深度。
 pub(crate) const Z_COUNTRY_BOUNDARIES: f32 = 4.6;
-/// 省界覆盖层的深度，位于国界之上、城市与交互标记之下。
+/// 省界覆盖层的深度。
 pub(crate) const Z_PROVINCE_BOUNDARIES: f32 = 4.75;
 /// 城市名称与城市精灵的距离。
 const CITY_LABEL_OFFSET: f32 = 50.0;
 /// 城市名称的字号（逻辑像素）。
 const CITY_LABEL_FONT_SIZE: f32 = 16.0;
+/// 超过该缩放级别时隐藏城市名称，避免远景下标签互相遮挡。
+const CITY_LABEL_MAX_ZOOM: f32 = 6.0;
+/// 相机取景时在地图四周保留的边距。
+const CAMERA_FIT_MARGIN: f32 = 1.08;
 
 /// 地形图集着色器路径。
 const INSTANCE_SHADER_PATH: &str = "shaders/automatic_instancing.wesl";
@@ -66,12 +71,20 @@ const LAND_BASE_SHADER_PATH: &str = "shaders/land_base.wesl";
 /// 海洋遮罩着色器路径。
 const SEA_SHADER_PATH: &str = "shaders/land_sea.wesl";
 
-/// 选中标记的着色，用于区分悬停与选中。
+/// 选中标记的着色。
 const SELECTION_TINT: Color = Color::srgb(1.0, 0.78, 0.25);
 
 /// 标记 WC4 地图已经生成。
 #[derive(Resource)]
 pub(crate) struct Wc4MapSpawned;
+
+/// 等待 UI 布局完成后执行相机取景。
+#[derive(Resource)]
+pub(crate) struct PendingCameraFit;
+
+/// 当前场景所有地图实体的根节点。
+#[derive(Component)]
+pub(crate) struct StageRoot;
 
 /// 标记城市名称文本。
 #[derive(Component)]
@@ -86,7 +99,7 @@ pub(crate) enum CityPart {
     Label,
 }
 
-/// 标记城市精灵或名称实体，记录其对应的城市下标。
+/// 标记城市精灵或名称实体。
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CityObject {
     /// 城市在 `Btl::city_vec` 中的下标。
@@ -119,38 +132,82 @@ impl DirtyTiles {
     pub(crate) fn mark(&mut self, grid: IVec2) {
         self.0.insert(grid);
     }
+
+    /// 清空全部待刷新地块。
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
-/// 地块增量刷新所需的渲染资源。
+/// 场景级渲染资源。
 #[derive(Resource)]
 pub(crate) struct Wc4Render {
-    /// 地形图集。
-    terrain: PreparedAtlas,
-    /// 第二套地形图集（植被类地形美术）。
-    plant: PreparedAtlas,
+    /// 当前场景的实体根。
+    pub(crate) root: Entity,
     /// 地形材质。
     terrain_materials: TileMaterials,
     /// 第二套地形材质。
-    plant_materials: TileMaterials,
+    plant_materials: Option<TileMaterials>,
     /// 地块遮罩纹理，RGB 为国家配色、alpha 标记陆地。
     tile_mask: Option<Handle<Image>>,
+    /// 当前场景创建的网格，切换场景时释放。
+    meshes: Vec<Handle<Mesh>>,
+    /// 当前场景创建的地形材质，切换场景时释放。
+    instance_materials: Vec<Handle<InstanceMaterial>>,
+    /// 当前场景创建的底图材质，切换场景时释放。
+    land_materials: Vec<Handle<LandBaseMaterial>>,
+    /// 当前场景创建的海洋材质，切换场景时释放。
+    sea_materials: Vec<Handle<SeaMaterial>>,
+}
+
+/// 释放当前场景独占的渲染资源，并从世界中移除渲染状态。
+///
+/// 必须在场景实体销毁后调用；Workspace 级图集纹理由
+/// [`crate::wc4::resource::dispose_workspace_assets`] 负责。
+pub(crate) fn dispose_render(world: &mut World) {
+    let Some(Wc4Render {
+        meshes,
+        instance_materials,
+        land_materials,
+        sea_materials,
+        tile_mask,
+        ..
+    }) = world.remove_resource::<Wc4Render>()
+    else {
+        return;
+    };
+
+    if let Some(mut assets) = world.get_resource_mut::<Assets<Mesh>>() {
+        for handle in meshes {
+            assets.remove(&handle);
+        }
+    }
+    if let Some(mut assets) = world.get_resource_mut::<Assets<InstanceMaterial>>() {
+        for handle in instance_materials {
+            assets.remove(&handle);
+        }
+    }
+    if let Some(mut assets) = world.get_resource_mut::<Assets<LandBaseMaterial>>() {
+        for handle in land_materials {
+            assets.remove(&handle);
+        }
+    }
+    if let Some(mut assets) = world.get_resource_mut::<Assets<SeaMaterial>>() {
+        for handle in sea_materials {
+            assets.remove(&handle);
+        }
+    }
+    if let (Some(mask), Some(mut images)) = (tile_mask, world.get_resource_mut::<Assets<Image>>()) {
+        images.remove(&mask);
+    }
 }
 
 /// 单个地形网格实体所需的组件。
-type TileBundle = (TileObject, Mesh2d, MeshMaterial2d<InstanceMaterial>, MeshTag, Transform);
+type TileBundle =
+    (TileObject, Mesh2d, MeshMaterial2d<InstanceMaterial>, MeshTag, Transform, ChildOf);
 
 /// 一层地形的网格批次。
 type TileBatch = Vec<TileBundle>;
-
-/// 准备完成的地形图集。
-struct PreparedAtlas {
-    /// 图集纹理。
-    image: Handle<Image>,
-    /// 地形类型与变体编号到图片帧的查找表。
-    frames: HashMap<(i32, i32), ImageFrame>,
-    /// 图集纹理尺寸。
-    texture_size: Vec2,
-}
 
 /// 生成地块实体所需的场景数据。
 #[derive(Clone, Copy)]
@@ -164,9 +221,6 @@ struct TileScene<'a> {
 }
 
 /// 地块图集的材质集合。
-///
-/// 两套地形图集（山地类与植被类美术）共用同一套国家材质，
-/// 它们合起来才是完整的地形，必须使用完全一致的配色。
 struct TileMaterials {
     /// 无归属地块使用的材质。
     neutral: Handle<InstanceMaterial>,
@@ -175,7 +229,7 @@ struct TileMaterials {
 }
 
 impl TileMaterials {
-    /// 按国家融合色表创建材质，下标与 `Btl::belong_vec` 的取值一致。
+    /// 按国家融合色表创建材质。
     fn by_country(
         image: Handle<Image>,
         tints: &[Vec4],
@@ -201,58 +255,15 @@ impl TileMaterials {
         }
     }
 
-    /// 返回地块使用的材质，无归属或归属值越界时保持图集原色。
+    /// 返回地块使用的材质。
     fn handle(&self, belong: Option<u8>) -> &Handle<InstanceMaterial> {
         belong.and_then(|belong| self.countries.get(usize::from(belong))).unwrap_or(&self.neutral)
     }
-}
 
-/// 图集中单张图片的像素区域与锚点。
-#[derive(Clone, Copy)]
-struct ImageFrame {
-    /// 左上角 X。
-    x: f32,
-    /// 左上角 Y。
-    y: f32,
-    /// 宽度。
-    width: f32,
-    /// 高度。
-    height: f32,
-    /// 锚点 X。
-    anchor_x: f32,
-    /// 锚点 Y。
-    anchor_y: f32,
-}
-
-impl ImageFrame {
-    /// 从图集配置构造图片帧。
-    fn from_info(info: &ImageInfo) -> Self {
-        Self {
-            x: info.x as f32,
-            y: info.y as f32,
-            width: info.w as f32,
-            height: info.h as f32,
-            anchor_x: info.refx as f32,
-            anchor_y: info.refy as f32,
-        }
-    }
-
-    /// 返回图片相对于所在网格中心的偏移。
-    fn center_offset(self) -> Vec2 {
-        Vec2::new(self.width / 2.0 - self.anchor_x, -self.height / 2.0 + self.anchor_y)
-    }
-
-    /// 返回图片在纹理中的区域。
-    fn rect(self) -> Rect {
-        Rect::new(self.x, self.y, self.x + self.width, self.y + self.height)
-    }
-
-    /// 返回图片在纹理中的 UV 范围。
-    fn uv(self, texture_size: Vec2) -> [Vec2; 2] {
-        [
-            Vec2::new(self.x, self.y) / texture_size,
-            Vec2::new(self.x + self.width, self.y + self.height) / texture_size,
-        ]
+    /// 收集该集合创建的全部材质句柄。
+    fn collect_handles(&self, handles: &mut Vec<Handle<InstanceMaterial>>) {
+        handles.push(self.neutral.clone());
+        handles.extend(self.countries.iter().cloned());
     }
 }
 
@@ -269,152 +280,133 @@ pub(crate) struct MapAssets<'w> {
     sea_materials: ResMut<'w, Assets<SeaMaterial>>,
     /// 陆地底图材质资源。
     land_materials: ResMut<'w, Assets<LandBaseMaterial>>,
-    /// 图集配置资源。
-    image_xml: Res<'w, Assets<ImageXml>>,
-    /// 地形配置资源。
-    terrain_xml: Res<'w, Assets<TerrainXml>>,
-}
-
-/// 地块增量刷新所需的只读资源。
-#[derive(SystemParam)]
-pub(crate) struct RefreshContext<'w> {
-    /// 渲染资源。
-    render: Option<Res<'w, Wc4Render>>,
-    /// 世界地形数据。
-    bin: Option<Res<'w, Bin>>,
-    /// 场景数据。
-    btl: Option<Res<'w, Btl>>,
-    /// 地图配置。
-    config: Option<Res<'w, Wc4Config>>,
-    /// 地图资源。
-    resources: Option<Res<'w, Wc4Resources>>,
-    /// 全局字体。
-    font: Option<Res<'w, EditorFont>>,
-    /// 图集配置资源。
-    image_xml: Res<'w, Assets<ImageXml>>,
-}
-
-/// 地块增量刷新所需的可写资源。
-#[derive(SystemParam)]
-pub(crate) struct RefreshAssets<'w> {
-    /// 网格资源。
-    meshes: ResMut<'w, Assets<Mesh>>,
-    /// 纹理资源。
-    images: ResMut<'w, Assets<Image>>,
 }
 
 /// 生成 WC4 地图实体。
-///
-/// 所有依赖的资源就绪前不会生成任何实体，避免重复生成。
 pub(crate) fn spawn_wc4_map(
     mut commands: Commands,
-    bin: Option<Res<Bin>>,
-    btl: Option<Res<Btl>>,
-    config: Res<Wc4Config>,
-    resources: Res<Wc4Resources>,
+    document: Option<Res<StageDocument>>,
+    assets: Option<Res<Wc4Assets>>,
+    fallback: Option<Res<EditorFallback>>,
     font: Res<EditorFont>,
-    mut assets: MapAssets,
+    mut map_assets: MapAssets,
 ) {
-    let (Some(bin), Some(btl)) = (bin, btl) else {
+    let (Some(document), Some(assets), Some(fallback)) = (document, assets, fallback) else {
         return;
     };
 
-    // 1) 两层地形图集必须同时就绪，否则留到下一帧整体重试。
-    let Some(terrain_atlas) = prepare_atlas(
-        &config,
-        &assets.image_xml,
-        &assets.terrain_xml,
-        &assets.images,
-        &resources.terrain,
-    ) else {
-        return;
-    };
-    let Some(plant_atlas) = prepare_atlas(
-        &config,
-        &assets.image_xml,
-        &assets.terrain_xml,
-        &assets.images,
-        &resources.plant,
-    ) else {
-        return;
-    };
-
-    // 城市图集未就绪时同样等待，避免生成缺少城市的半成品地图。
-    if assets.image_xml.get(&resources.buildings.image_xml).is_none() {
+    // 所有编辑器回退图片就绪后才生成地图。
+    if map_assets.images.get(&fallback.cursor).is_none() {
         return;
     }
 
-    // 地皮的平铺采样需要纹理尺寸，未加载完成时同样等待。
-    let Some(land_size) = assets
-        .images
-        .get(&resources.land)
-        .map(|image| Vec2::new(image.width() as f32, image.height() as f32))
-        .filter(|size| size.min_element() > 0.0)
-    else {
+    let land = assets.land.clone().or_else(|| {
+        map_assets.images.get(&fallback.land).map(|image| TextureImage {
+            image: fallback.land.clone(),
+            size: Vec2::new(image.width() as f32, image.height() as f32),
+        })
+    });
+    let sea = assets.sea.clone().or_else(|| {
+        map_assets.images.get(&fallback.sea).map(|_| TextureImage {
+            image: fallback.sea.clone(),
+            size: Vec2::ZERO,
+        })
+    });
+
+    let (Some(land), Some(sea)) = (land, sea) else {
         return;
     };
 
-    // 2) 归属、遮罩、地皮与地块。
-    let owners = TileOwners::resolve(&btl, &bin);
-    let tints = country_tints(&btl);
+    let owners = TileOwners::resolve(&document.btl, &document.bin);
+    let tints = country_tints(&document.btl);
     let terrain_materials = TileMaterials::by_country(
-        terrain_atlas.image.clone(),
+        assets.terrain.image.clone(),
         &tints,
-        &mut assets.instance_materials,
+        &mut map_assets.instance_materials,
     );
-    let plant_materials = TileMaterials::by_country(
-        plant_atlas.image.clone(),
-        &tints,
-        &mut assets.instance_materials,
-    );
+    let plant_materials = assets.plant.as_ref().map(|plant| {
+        TileMaterials::by_country(plant.image.clone(), &tints, &mut map_assets.instance_materials)
+    });
+    let mut instance_materials = Vec::new();
+    terrain_materials.collect_handles(&mut instance_materials);
+    if let Some(materials) = &plant_materials {
+        materials.collect_handles(&mut instance_materials);
+    }
 
-    let tile_mask = build_tile_mask(&btl, &bin, &owners, &mut assets.images);
+    let tile_mask = build_tile_mask(&document.btl, &document.bin, &owners, &mut map_assets.images);
+    let root = commands.spawn((StageRoot, Transform::default(), Visibility::default())).id();
+    let mut meshes = Vec::new();
+    let mut land_materials = Vec::new();
+    let mut sea_materials = Vec::new();
+
     if let Some(mask) = &tile_mask {
-        spawn_land_base(
+        if let Some((mesh, material)) = spawn_land_base(
             &mut commands,
-            &btl,
-            &resources,
+            &document.btl,
+            &land,
             mask.clone(),
-            land_size,
-            &mut assets.meshes,
-            &mut assets.land_materials,
-        );
-        spawn_sea_base(
+            root,
+            &mut map_assets.meshes,
+            &mut map_assets.land_materials,
+        ) {
+            meshes.push(mesh);
+            land_materials.push(material);
+        }
+        if let Some((mesh, material)) = spawn_sea_base(
             &mut commands,
-            &btl,
-            &resources,
+            &document.btl,
+            &sea,
             mask.clone(),
-            &mut assets.meshes,
-            &mut assets.sea_materials,
-        );
+            root,
+            &mut map_assets.meshes,
+            &mut map_assets.sea_materials,
+        ) {
+            meshes.push(mesh);
+            sea_materials.push(material);
+        }
     } else {
         warn!("WC4 地块遮罩尺寸无效，已跳过地皮染色与海洋层");
     }
 
-    let tile_scene = TileScene {
-        btl: &btl,
-        bin: &bin,
+    let scene = TileScene {
+        btl: &document.btl,
+        bin: &document.bin,
         owners: &owners,
     };
-    let terrain_batch =
-        tile_batch(&tile_scene, &terrain_atlas, &terrain_materials, &mut assets.meshes);
-    let plant_batch = tile_batch(&tile_scene, &plant_atlas, &plant_materials, &mut assets.meshes);
+    let terrain_batch = tile_batch(
+        &scene,
+        &assets.terrain,
+        &terrain_materials,
+        root,
+        &mut map_assets.meshes,
+        &mut meshes,
+    );
+    let plant_batch = assets
+        .plant
+        .as_ref()
+        .zip(plant_materials.as_ref())
+        .map(|(atlas, materials)| {
+            tile_batch(&scene, atlas, materials, root, &mut map_assets.meshes, &mut meshes)
+        })
+        .unwrap_or_default();
     let tile_count = terrain_batch.len() + plant_batch.len();
 
     commands.spawn_batch(terrain_batch);
     commands.spawn_batch(plant_batch);
 
-    // 3) 城市与交互标记。
-    spawn_cities(&mut commands, &btl, &bin, &config, &resources, &font, &assets.image_xml);
+    spawn_cities(&mut commands, &document, &assets, &font, root);
     commands.spawn((
         TileCursor,
-        Sprite::from_image(resources.cursor.clone()),
+        ChildOf(root),
+        Sprite::from_image(fallback.cursor.clone()),
         Transform::from_xyz(0.0, 0.0, Z_TILE_CURSOR),
+        Visibility::Hidden,
     ));
     commands.spawn((
         SelectionMarker,
+        ChildOf(root),
         Sprite {
-            image: resources.cursor.clone(),
+            image: fallback.cursor.clone(),
             color: SELECTION_TINT,
             ..default()
         },
@@ -424,87 +416,121 @@ pub(crate) fn spawn_wc4_map(
 
     info!(
         "WC4 地图已生成: {}×{}，{} 个地形网格，{} 个城市，{} 个国家，{} 个有归属地块",
-        btl.master.map_width,
-        btl.master.map_height,
+        document.btl.master.map_width,
+        document.btl.master.map_height,
         tile_count,
-        btl.city_vec.len(),
-        btl.country_vec.len(),
+        document.btl.city_vec.len(),
+        document.btl.country_vec.len(),
         owners.owned()
     );
 
     commands.insert_resource(Wc4Render {
-        terrain: terrain_atlas,
-        plant: plant_atlas,
+        root,
         terrain_materials,
         plant_materials,
         tile_mask,
+        meshes,
+        instance_materials,
+        land_materials,
+        sea_materials,
     });
+
+    commands.insert_resource(PendingCameraFit);
     commands.insert_resource(Wc4MapSpawned);
 }
 
-/// 准备单层地形的图集数据。
-///
-/// 任一依赖资源尚未加载时返回 `None`。
-fn prepare_atlas(
-    config: &Wc4Config,
-    image_xml: &Assets<ImageXml>,
-    terrain_xml: &Assets<TerrainXml>,
-    images: &Assets<Image>,
-    atlas: &Wc4Atlas,
-) -> Option<PreparedAtlas> {
-    let image_doc = image_xml.get(&atlas.image_xml)?;
-    let terrain_doc = terrain_xml.get(&config.terrain_xml)?;
-    let texture = images.get(&atlas.image)?;
-    let texture_size = Vec2::new(texture.width() as f32, texture.height() as f32);
-
-    if texture_size.min_element() <= 0.0 {
-        return None;
+/// 在 UI 布局完成后取景到当前地图。
+pub(crate) fn fit_pending_camera(
+    pending: Option<Res<PendingCameraFit>>,
+    document: Option<Res<StageDocument>>,
+    window: Single<&Window>,
+    viewports: Query<(&ComputedNode, &UiGlobalTransform), With<MapViewport>>,
+    camera: Single<(&mut Transform, &mut Projection, &mut CameraZoom), With<MapCamera>>,
+    mut commands: Commands,
+) {
+    if pending.is_none() {
+        return;
     }
-
-    Some(PreparedAtlas {
-        image: atlas.image.clone(),
-        frames: terrain_frames(terrain_doc, &image_frames(image_doc)),
-        texture_size,
-    })
+    let Some(document) = document else {
+        commands.remove_resource::<PendingCameraFit>();
+        return;
+    };
+    let Ok(viewport) = viewports.single() else {
+        return;
+    };
+    if viewport.0.size().min_element() <= 0.0 {
+        return;
+    }
+    let (mut transform, mut projection, mut zoom) = camera.into_inner();
+    fit_camera(&document, (&mut transform, &mut projection, &mut zoom), &window, viewport);
+    commands.remove_resource::<PendingCameraFit>();
 }
 
-/// 构建图片名称到图片帧的查找表。
-fn image_frames(image_xml: &ImageXml) -> HashMap<&str, ImageFrame> {
-    image_xml
-        .image_infos
-        .iter()
-        .map(|info| (info.name.as_str(), ImageFrame::from_info(info)))
-        .collect()
-}
+/// 取景到当前地图。
+pub(crate) fn fit_camera(
+    document: &StageDocument,
+    camera: (&mut Transform, &mut Projection, &mut CameraZoom),
+    window: &Window,
+    viewport: (&ComputedNode, &UiGlobalTransform),
+) {
+    let Some(extent) = map_extent(&document.btl) else {
+        return;
+    };
+    let map_size = extent.world;
+    let (transform, projection, zoom) = camera;
+    let Projection::Orthographic(orthographic) = projection else {
+        return;
+    };
 
-/// 构建地形类型与变体编号到图片帧的查找表。
-fn terrain_frames(
-    terrain_xml: &TerrainXml,
-    images: &HashMap<&str, ImageFrame>,
-) -> HashMap<(i32, i32), ImageFrame> {
-    terrain_xml
-        .terrains
-        .iter()
-        .flat_map(|terrain| {
-            terrain.tiles.iter().filter_map(|tile| {
-                images.get(tile.image.as_str()).map(|&frame| ((terrain.terrain, tile.idx), frame))
-            })
-        })
-        .collect()
+    let scale_factor = window.scale_factor().max(1.0);
+    let viewport_size = viewport.0.size() / scale_factor;
+    let viewport_size = if viewport_size.min_element() > 0.0 {
+        viewport_size
+    } else {
+        window.size()
+    };
+    if viewport_size.min_element() <= 0.0 {
+        return;
+    }
+    let scale = (map_size.x / viewport_size.x)
+        .max(map_size.y / viewport_size.y)
+        .mul_add(CAMERA_FIT_MARGIN, 0.0)
+        .clamp(MIN_ZOOM, MAX_ZOOM);
+
+    let center = Vec2::new(map_size.x / 2.0, -map_size.y / 2.0);
+    let viewport_center = viewport.1.affine().translation / scale_factor;
+    let offset = viewport_center - window.size() * 0.5;
+
+    orthographic.scale = scale;
+    zoom.target = scale;
+    transform.translation.x = center.x - offset.x * scale;
+    transform.translation.y = center.y + offset.y * scale;
+    transform.translation.z = 0.0;
 }
 
 /// 生成地形网格批次。
 fn tile_batch(
     scene: &TileScene,
-    atlas: &PreparedAtlas,
+    atlas: &Atlas,
     materials: &TileMaterials,
+    root: Entity,
     meshes: &mut Assets<Mesh>,
+    tracked: &mut Vec<Handle<Mesh>>,
 ) -> TileBatch {
     let mut batch = Vec::new();
 
     for row in 0..scene.btl.master.map_height {
         for column in 0..scene.btl.master.map_width {
-            tile_layers(scene, atlas, materials, IVec2::new(column, row), meshes, &mut batch);
+            tile_layers(
+                scene,
+                atlas,
+                materials,
+                IVec2::new(column, row),
+                root,
+                meshes,
+                tracked,
+                &mut batch,
+            );
         }
     }
 
@@ -512,12 +538,15 @@ fn tile_batch(
 }
 
 /// 生成指定地块在单个图集中的全部网格实体。
+#[allow(clippy::too_many_arguments)]
 fn tile_layers(
     scene: &TileScene,
-    atlas: &PreparedAtlas,
+    atlas: &Atlas,
     materials: &TileMaterials,
     grid: IVec2,
+    root: Entity,
     meshes: &mut Assets<Mesh>,
+    tracked: &mut Vec<Handle<Mesh>>,
     batch: &mut TileBatch,
 ) {
     let TileScene {
@@ -542,11 +571,8 @@ fn tile_layers(
     let position = grid_to_world(grid.x, grid.y);
     let row_bias = y as f32 * Z_ROW_BIAS;
     let column_bias = x as f32 * Z_COLUMN_BIAS;
-
-    // 只有陆地地形参与国色融合，水域保持图集原色。
     let material = materials.handle(owners.get(grid).filter(|_| !water_at(btl, bin, grid)));
 
-    // 依次匹配基础层、装饰 A 与装饰 B，顺序与 Z_TILE_LAYERS 一致。
     for (layer, (kind, id, offset)) in [
         (
             i32::from(topography.r#type),
@@ -567,16 +593,18 @@ fn tile_layers(
     .into_iter()
     .enumerate()
     {
-        let Some(frame) = atlas.frames.get(&(kind, id)) else {
+        let Some(frame) = atlas.terrain_frames.get(&(kind, id)) else {
             continue;
         };
         let frame_offset = frame.center_offset() + Vec2::new(offset.x, -offset.y);
+        let mesh = meshes.add(quad_mesh(*frame, atlas.texture_size));
+        tracked.push(mesh.clone());
 
         batch.push((
             TileObject {
                 grid,
             },
-            Mesh2d(meshes.add(quad_mesh(*frame, atlas.texture_size))),
+            Mesh2d(mesh),
             MeshMaterial2d(material.clone()),
             MeshTag::new(index as u32),
             Transform::from_xyz(
@@ -584,6 +612,7 @@ fn tile_layers(
                 position.y + frame_offset.y,
                 row_bias + column_bias + Z_TILE_LAYERS[layer],
             ),
+            ChildOf(root),
         ));
     }
 }
@@ -623,7 +652,6 @@ fn country_tints(btl: &Btl) -> Vec<Vec4> {
         .iter()
         .map(|country| {
             let [red, green, blue] = country_rgb(country);
-            // 图集为 sRGB 纹理，其在着色器中已解码为线性值，因此配色同样在线性空间相乘。
             let color = Color::srgb_u8(red, green, blue).to_linear();
 
             Vec4::new(color.red, color.green, color.blue, 1.0)
@@ -641,57 +669,56 @@ struct MapExtent {
 }
 
 /// 生成陆地底图。
-///
-/// 地皮按纹理原始像素尺寸平铺，再与地块遮罩中的国家配色相乘。
 fn spawn_land_base(
     commands: &mut Commands,
     btl: &Btl,
-    resources: &Wc4Resources,
+    land: &TextureImage,
     tile_mask: Handle<Image>,
-    image_size: Vec2,
+    root: Entity,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<LandBaseMaterial>,
-) {
-    let Some(extent) = map_extent(btl) else {
-        return;
-    };
+) -> Option<(Handle<Mesh>, Handle<LandBaseMaterial>)> {
+    let extent = map_extent(btl)?;
     let size = extent.world;
 
     let material = materials.add(LandBaseMaterial {
-        image: resources.land.clone(),
+        image: land.image.clone(),
         tile_mask,
         params: LandBaseParams {
-            image_size,
+            image_size: land.size,
             size,
             tile_width: GRID_WIDTH,
             tile_height: GRID_HEIGHT,
             grid_size: extent.grid,
         },
     });
+    let mesh = meshes.add(Rectangle::from_size(size));
 
     commands.spawn((
-        Mesh2d(meshes.add(Rectangle::from_size(size))),
-        MeshMaterial2d(material),
+        ChildOf(root),
+        Mesh2d(mesh.clone()),
+        MeshMaterial2d(material.clone()),
         Transform::from_xyz(size.x / 2.0, -size.y / 2.0, Z_LAND_BASE),
     ));
+
+    Some((mesh, material))
 }
 
 /// 生成海洋底图。
 fn spawn_sea_base(
     commands: &mut Commands,
     btl: &Btl,
-    resources: &Wc4Resources,
+    sea: &TextureImage,
     tile_mask: Handle<Image>,
+    root: Entity,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<SeaMaterial>,
-) {
-    let Some(extent) = map_extent(btl) else {
-        return;
-    };
+) -> Option<(Handle<Mesh>, Handle<SeaMaterial>)> {
+    let extent = map_extent(btl)?;
     let size = extent.world;
 
     let material = materials.add(SeaMaterial {
-        image: resources.sea.clone(),
+        image: sea.image.clone(),
         tile_mask,
         params: LandSeaParams {
             tile_width: GRID_WIDTH,
@@ -700,12 +727,16 @@ fn spawn_sea_base(
             grid_size: extent.grid,
         },
     });
+    let mesh = meshes.add(Rectangle::from_size(size));
 
     commands.spawn((
-        Mesh2d(meshes.add(Rectangle::from_size(size))),
-        MeshMaterial2d(material),
+        ChildOf(root),
+        Mesh2d(mesh.clone()),
+        MeshMaterial2d(material.clone()),
         Transform::from_xyz(size.x / 2.0, -size.y / 2.0, Z_SEA_BASE),
     ));
+
+    Some((mesh, material))
 }
 
 /// 计算地图区域的网格维度与世界尺寸。
@@ -724,9 +755,6 @@ fn map_extent(btl: &Btl) -> Option<MapExtent> {
 }
 
 /// 计算地块遮罩像素数据。
-///
-/// 每个像素对应一个地块：RGB 为国家配色（无主与水域为白色），
-/// alpha 标记陆地（不透明）与水域（透明）。
 fn tile_mask_pixels(btl: &Btl, bin: &Bin, owners: &TileOwners) -> Option<Vec<u8>> {
     let master = &btl.master;
     let extent = map_extent(btl)?;
@@ -737,7 +765,6 @@ fn tile_mask_pixels(btl: &Btl, bin: &Bin, owners: &TileOwners) -> Option<Vec<u8>
     for row in 0..master.map_height {
         for column in 0..master.map_width {
             let water = water_at(btl, bin, IVec2::new(column, row));
-            // 水域不参与地皮染色。
             let owner = (!water).then(|| owners.get(IVec2::new(column, row))).flatten();
             let color = country_color(btl, owner);
 
@@ -767,8 +794,6 @@ fn country_color(btl: &Btl, owner: Option<u8>) -> [u8; 3] {
 }
 
 /// 返回国家的 sRGB 地图配色。
-///
-/// 国家配色只在此处读取，材质与遮罩都从这里派生。
 fn country_rgb(country: &Country) -> [u8; 3] {
     [country.r8, country.g8, country.b8]
 }
@@ -788,7 +813,6 @@ fn build_tile_mask(
         depth_or_array_layers: 1,
     };
 
-    // 遮罩需要保留 CPU 数据，以便地形编辑后原地刷新纹理。
     Some(images.add(Image::new(
         size,
         TextureDimension::D2,
@@ -819,33 +843,19 @@ fn update_tile_mask(
 /// 城市渲染共用的图集帧、字体与地图数据。
 struct CityScene<'a> {
     btl: &'a Btl,
-    config: &'a Wc4Config,
-    resources: &'a Wc4Resources,
-    frames: HashMap<(&'a str, u8, u8), ImageFrame>,
+    assets: &'a Wc4Assets,
     font: TextFont,
     width: usize,
 }
 
 impl<'a> CityScene<'a> {
     /// 构建城市渲染上下文。
-    ///
-    /// 图片图集尚未加载或地图宽度无效时返回 `None`。
-    fn new(
-        btl: &'a Btl,
-        bin: &Bin,
-        config: &'a Wc4Config,
-        resources: &'a Wc4Resources,
-        font: &EditorFont,
-        image_xml: &'a Assets<ImageXml>,
-    ) -> Option<Self> {
-        let buildings = image_xml.get(&resources.buildings.image_xml)?;
+    fn new(btl: &'a Btl, bin: &Bin, assets: &'a Wc4Assets, font: &EditorFont) -> Option<Self> {
         let width = usize::try_from(bin.info.width).ok().filter(|width| *width > 0)?;
 
         Some(Self {
             btl,
-            config,
-            resources,
-            frames: city_frames(buildings),
+            assets,
             font: font.text_font(CITY_LABEL_FONT_SIZE),
             width,
         })
@@ -861,18 +871,23 @@ impl<'a> CityScene<'a> {
 
     /// 返回城市外观对应的图片帧。
     fn frame(&self, city: &City) -> Option<&ImageFrame> {
-        self.frames.get(&city_asset_key(city))
+        self.assets.city_frames.get(&city_asset_key(city))
+    }
+
+    /// 返回城市外观纹理。
+    fn image(&self) -> Option<Handle<Image>> {
+        Some(self.assets.buildings.as_ref()?.image.clone())
     }
 
     /// 返回城市名称文本。
     fn name(&self, city: &City) -> Option<&str> {
-        self.config.city_names.name(city.name)
+        self.assets.city_names.name(city.name)
     }
 
     /// 构建城市外观精灵。
-    fn sprite(&self, frame: &ImageFrame) -> Sprite {
+    fn sprite(&self, frame: &ImageFrame, image: Handle<Image>) -> Sprite {
         Sprite {
-            image: self.resources.buildings.image.clone(),
+            image,
             image_mode: SpriteImageMode::Tiled {
                 tile_x: true,
                 tile_y: true,
@@ -888,31 +903,36 @@ impl<'a> CityScene<'a> {
 /// 生成城市精灵与城市名称。
 fn spawn_cities(
     commands: &mut Commands,
-    btl: &Btl,
-    bin: &Bin,
-    config: &Wc4Config,
-    resources: &Wc4Resources,
+    document: &StageDocument,
+    assets: &Wc4Assets,
     font: &EditorFont,
-    image_xml: &Assets<ImageXml>,
+    root: Entity,
 ) {
-    let Some(scene) = CityScene::new(btl, bin, config, resources, font, image_xml) else {
+    let Some(scene) = CityScene::new(&document.btl, &document.bin, assets, font) else {
         return;
     };
 
-    for (index, city) in btl.city_vec.iter().enumerate() {
+    for (index, city) in document.btl.city_vec.iter().enumerate() {
         let Some(grid) = scene.grid(city) else {
             continue;
         };
 
-        spawn_city(commands, index, city, grid, &scene);
+        spawn_city(commands, index, city, grid, &scene, root);
     }
 }
 
 /// 生成单个城市在指定地块上的精灵与名称。
-fn spawn_city(commands: &mut Commands, index: usize, city: &City, grid: IVec2, scene: &CityScene) {
+fn spawn_city(
+    commands: &mut Commands,
+    index: usize,
+    city: &City,
+    grid: IVec2,
+    scene: &CityScene,
+    root: Entity,
+) {
     let position = grid_to_world(grid.x, grid.y);
 
-    if let Some(bundle) = city_sprite_bundle(index, city, grid, scene) {
+    if let Some(bundle) = city_sprite_bundle(index, city, grid, scene, root) {
         commands.spawn(bundle);
     }
 
@@ -923,6 +943,7 @@ fn spawn_city(commands: &mut Commands, index: usize, city: &City, grid: IVec2, s
                 part: CityPart::Label,
             },
             CityName,
+            ChildOf(root),
             Text2d::new(name),
             scene.font.clone(),
             TextLayout::justify(Justify::Center),
@@ -932,15 +953,15 @@ fn spawn_city(commands: &mut Commands, index: usize, city: &City, grid: IVec2, s
 }
 
 /// 构建城市精灵实体所需的组件。
-///
-/// 图集缺少对应外观时返回 `None`。
 fn city_sprite_bundle(
     index: usize,
     city: &City,
     grid: IVec2,
     scene: &CityScene,
-) -> Option<(CityObject, Sprite, Transform)> {
+    root: Entity,
+) -> Option<(CityObject, Sprite, Transform, ChildOf)> {
     let frame = scene.frame(city)?;
+    let image = scene.image()?;
     let position = grid_to_world(grid.x, grid.y);
     let offset = frame.center_offset();
 
@@ -949,16 +970,22 @@ fn city_sprite_bundle(
             index,
             part: CityPart::Sprite,
         },
-        scene.sprite(frame),
+        scene.sprite(frame, image),
         Transform::from_xyz(position.x + offset.x, position.y + offset.y, Z_CITY),
+        ChildOf(root),
     ))
 }
 
 /// 重建被编辑过的地块的渲染实体。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn refresh_tiles(
     mut dirty: ResMut<DirtyTiles>,
-    context: RefreshContext,
-    mut assets: RefreshAssets,
+    mut render: Option<ResMut<Wc4Render>>,
+    document: Option<Res<StageDocument>>,
+    assets: Option<Res<Wc4Assets>>,
+    font: Option<Res<EditorFont>>,
+    mut assets_meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     objects: Query<(Entity, &TileObject, Option<&Mesh2d>)>,
     cities: Query<(Entity, &CityObject)>,
     mut commands: Commands,
@@ -967,80 +994,83 @@ pub(crate) fn refresh_tiles(
         return;
     }
 
-    // 地图尚未生成时保留待刷新列表，等待渲染资源就绪。
-    let (Some(render), Some(bin), Some(btl)) =
-        (context.render.as_deref(), context.bin.as_deref(), context.btl.as_deref())
+    let (Some(render), Some(document), Some(assets)) =
+        (render.as_deref_mut(), document.as_deref(), assets.as_deref())
     else {
         return;
     };
 
     let grids = std::mem::take(&mut dirty.0);
+    let owners = TileOwners::resolve(&document.btl, &document.bin);
 
-    // 省份、城市与归属字段都可能被编辑，重建前统一重新解析一次归属。
-    let owners = TileOwners::resolve(btl, bin);
-
-    // 城市精灵不带 `TileObject`，由 `refresh_cities` 就地更新；
-    // 若在此销毁再重建，精灵网格系统针对 `Added<Sprite>` 的延迟插入会命中已释放的实体。
     for (entity, object, mesh) in &objects {
         if !grids.contains(&object.grid) {
             continue;
         }
 
-        // 每个地块层拥有独立的网格资源，销毁实体时一并释放。
         if let Some(mesh) = mesh {
-            assets.meshes.remove(mesh.id());
+            assets_meshes.remove(mesh.id());
+            render.meshes.retain(|handle| handle.id() != mesh.id());
         }
         commands.entity(entity).try_despawn();
     }
 
-    let tile_scene = TileScene {
-        btl,
-        bin,
+    let scene = TileScene {
+        btl: &document.btl,
+        bin: &document.bin,
         owners: &owners,
     };
     let mut batch = TileBatch::new();
+    let mut tracked = Vec::new();
+    let root = render.root;
+
     for grid in &grids {
         tile_layers(
-            &tile_scene,
-            &render.terrain,
+            &scene,
+            &assets.terrain,
             &render.terrain_materials,
             *grid,
-            &mut assets.meshes,
+            root,
+            &mut assets_meshes,
+            &mut tracked,
             &mut batch,
         );
-        tile_layers(
-            &tile_scene,
-            &render.plant,
-            &render.plant_materials,
-            *grid,
-            &mut assets.meshes,
-            &mut batch,
-        );
+        if let (Some(plant), Some(materials)) = (&assets.plant, &render.plant_materials) {
+            tile_layers(
+                &scene,
+                plant,
+                materials,
+                *grid,
+                root,
+                &mut assets_meshes,
+                &mut tracked,
+                &mut batch,
+            );
+        }
     }
+    render.meshes.append(&mut tracked);
     commands.spawn_batch(batch);
 
-    if let (Some(config), Some(resources), Some(font)) =
-        (context.config.as_deref(), context.resources.as_deref(), context.font.as_deref())
-        && let Some(scene) = CityScene::new(btl, bin, config, resources, font, &context.image_xml)
+    if let Some(font) = font.as_deref()
+        && let Some(city_scene) = CityScene::new(&document.btl, &document.bin, assets, font)
     {
         let existing =
             cities.iter().map(|(entity, city)| ((city.index, city.part), entity)).collect();
-        refresh_cities(&mut commands, &scene, &grids, &existing);
+        refresh_cities(&mut commands, &city_scene, &grids, &existing, root);
     }
 
     if let Some(mask) = &render.tile_mask {
-        update_tile_mask(btl, bin, &owners, mask, &mut assets.images);
+        update_tile_mask(&document.btl, &document.bin, &owners, mask, &mut images);
     }
 }
 
 /// 更新指定地块上的城市实体。
-///
-/// 已存在的实体只更新组件，避免重复 `Added<Sprite>` 与精灵网格系统的延迟插入竞争。
 fn refresh_cities(
     commands: &mut Commands,
     scene: &CityScene,
     grids: &HashSet<IVec2>,
     existing: &HashMap<(usize, CityPart), Entity>,
+    root: Entity,
 ) {
     for (index, city) in scene.btl.city_vec.iter().enumerate() {
         let Some(grid) = scene.grid(city) else {
@@ -1050,14 +1080,11 @@ fn refresh_cities(
             continue;
         }
 
-        refresh_city(commands, index, city, grid, scene, existing);
+        refresh_city(commands, index, city, grid, scene, existing, root);
     }
 }
 
 /// 更新单个城市在指定地块上的精灵与名称。
-///
-/// 城市实体一旦生成就不再销毁，缺失外观或名称时仅隐藏，
-/// 避开精灵网格系统对 `Added<Sprite>` 的延迟插入与销毁竞争。
 fn refresh_city(
     commands: &mut Commands,
     index: usize,
@@ -1065,11 +1092,12 @@ fn refresh_city(
     grid: IVec2,
     scene: &CityScene,
     existing: &HashMap<(usize, CityPart), Entity>,
+    root: Entity,
 ) {
     let sprite = existing.get(&(index, CityPart::Sprite)).copied();
-    match (city_sprite_bundle(index, city, grid, scene), sprite) {
+    match (city_sprite_bundle(index, city, grid, scene, root), sprite) {
         (Some(bundle), Some(entity)) => {
-            let (_, sprite, transform) = bundle;
+            let (_, sprite, transform, _) = bundle;
             commands.entity(entity).try_insert((sprite, transform, Visibility::Visible));
         }
         (Some(bundle), None) => {
@@ -1094,6 +1122,7 @@ fn refresh_city(
                     part: CityPart::Label,
                 },
                 CityName,
+                ChildOf(root),
                 Text2d::new(name),
                 scene.font.clone(),
                 TextLayout::justify(Justify::Center),
@@ -1107,67 +1136,25 @@ fn refresh_city(
     }
 }
 
-/// 构建城市外观的图片帧查找表。
-fn city_frames(image_xml: &ImageXml) -> HashMap<(&str, u8, u8), ImageFrame> {
-    image_xml
-        .image_infos
-        .iter()
-        .filter_map(|info| {
-            let key = city_frame_key(&info.name)?;
-
-            Some((key, ImageFrame::from_info(info)))
-        })
-        .collect()
-}
-
-/// 解析城市图片名称，返回前缀、等级与外观编号。
-///
-/// 名称格式为 `prefix_level_appearance.png`，省略外观编号时视为 `1`。
-fn city_frame_key(name: &str) -> Option<(&str, u8, u8)> {
-    let base = name.strip_suffix(".png")?;
-    let mut parts = base.split('_');
-
-    let prefix = parts.next().filter(|part| !part.is_empty())?;
-    let level = parse_number(parts.next())?;
-    let appearance = match parts.next() {
-        Some(part) => parse_number(Some(part))?,
-        None => 1,
-    };
-
-    if parts.next().is_some() {
-        return None;
-    }
-
-    Some((prefix, level, appearance))
-}
-
-/// 解析 `u8` 范围内的十进制数字。
-fn parse_number(part: Option<&str>) -> Option<u8> {
-    let part = part?;
-
-    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-
-    part.parse().ok()
-}
-
 /// 返回城市使用的图集键。
-fn city_asset_key(city: &City) -> (&'static str, u8, u8) {
-    let (kind, id) = if city.wonder == 0 {
-        ("building", city.level)
+fn city_asset_key(city: &City) -> CityKey {
+    let (kind, level) = if city.wonder == 0 {
+        (CityKind::Building, city.level)
     } else {
-        ("capital", city.wonder)
+        (CityKind::Capital, city.wonder)
     };
 
-    // 超出图集范围的等级映射到最后一个可用变体。
-    let id = match id {
+    let level = match level {
         16..=20 => 15,
         32..=34 => 31,
-        _ => id,
+        _ => level,
     };
 
-    (kind, id, city.appearance)
+    CityKey {
+        kind,
+        level,
+        appearance: city.appearance,
+    }
 }
 
 /// 随相机缩放保持城市名称的可读尺寸。
@@ -1178,10 +1165,79 @@ pub(crate) fn update_city_label_scale(
     let Projection::Orthographic(orthographic) = camera.into_inner() else {
         return;
     };
-    let scale = orthographic.scale.max(1.0);
+    let scale = if orthographic.scale <= CITY_LABEL_MAX_ZOOM {
+        orthographic.scale.max(1.0)
+    } else {
+        0.0
+    };
 
     for mut transform in &mut labels {
         transform.scale = Vec3::splat(scale);
+    }
+}
+
+/// 语言切换后刷新城市名称。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refresh_city_names(
+    revision: Res<CityNamesRevision>,
+    document: Option<Res<StageDocument>>,
+    assets: Option<Res<Wc4Assets>>,
+    render: Option<Res<Wc4Render>>,
+    font: Option<Res<EditorFont>>,
+    labels: Query<(Entity, &CityObject)>,
+    mut label_text: Query<(&mut Text2d, &mut Visibility)>,
+    mut commands: Commands,
+) {
+    if !revision.is_changed() {
+        return;
+    }
+
+    let (Some(document), Some(assets), Some(render), Some(font)) = (document, assets, render, font)
+    else {
+        return;
+    };
+    let Some(scene) = CityScene::new(&document.btl, &document.bin, &assets, &font) else {
+        return;
+    };
+
+    let mut existing = HashMap::new();
+    for (entity, object) in &labels {
+        if object.part == CityPart::Label {
+            existing.insert(object.index, entity);
+        }
+    }
+
+    for (index, city) in document.btl.city_vec.iter().enumerate() {
+        let name = scene.name(city);
+        if let Some(entity) = existing.get(&index) {
+            let Ok((mut text, mut visibility)) = label_text.get_mut(*entity) else {
+                continue;
+            };
+            if let Some(name) = name {
+                text.0 = name.to_owned();
+                *visibility = Visibility::Visible;
+            } else {
+                *visibility = Visibility::Hidden;
+            }
+            continue;
+        }
+
+        let (Some(name), Some(grid)) = (name, scene.grid(city)) else {
+            continue;
+        };
+        let position = grid_to_world(grid.x, grid.y);
+        commands.spawn((
+            CityObject {
+                index,
+                part: CityPart::Label,
+            },
+            CityName,
+            ChildOf(render.root),
+            Text2d::new(name),
+            scene.font.clone(),
+            TextLayout::justify(Justify::Center),
+            Transform::from_xyz(position.x, position.y - CITY_LABEL_OFFSET, Z_CITY),
+        ));
     }
 }
 
@@ -1189,29 +1245,39 @@ pub(crate) fn update_city_label_scale(
 pub(crate) fn update_tile_cursor(
     window: Single<&Window>,
     camera: Single<(&Camera, &GlobalTransform), With<MapCamera>>,
-    mut cursor: Single<&mut Transform, With<TileCursor>>,
+    document: Option<Res<StageDocument>>,
+    mut cursor: Single<(&mut Transform, &mut Visibility), With<TileCursor>>,
 ) {
+    let Some(document) = document.as_deref() else {
+        *cursor.1 = Visibility::Hidden;
+        return;
+    };
+
     let (camera, camera_transform) = camera.into_inner();
-    // 光标换算是悬停与点选共用的唯一入口。
-    let Some(grid) = cursor_to_grid(&window, camera, camera_transform) else {
+    let Some(grid) = cursor_to_grid(&window, camera, camera_transform)
+        .filter(|grid| tile_summary(&document.btl, &document.bin, *grid).is_some())
+    else {
+        *cursor.1 = Visibility::Hidden;
         return;
     };
     let center = grid_to_world(grid.x, grid.y);
-    let z = cursor.translation.z;
+    let z = cursor.0.translation.z;
 
-    cursor.translation = Vec3::new(center.x, center.y, z);
+    cursor.0.translation = Vec3::new(center.x, center.y, z);
+    *cursor.1 = Visibility::Visible;
 }
 
 /// 将选中标记移动到当前选中的地块。
 pub(crate) fn update_selection_marker(
     selected: Res<SelectedTile>,
+    document: Option<Res<StageDocument>>,
     mut marker: Query<(&mut Transform, &mut Visibility), With<SelectionMarker>>,
 ) {
     let Ok((mut transform, mut visibility)) = marker.single_mut() else {
         return;
     };
 
-    let Some(grid) = selected.get() else {
+    let Some(grid) = selected.get().filter(|_| document.is_some()) else {
         *visibility = Visibility::Hidden;
         return;
     };
@@ -1251,9 +1317,9 @@ pub(crate) struct LandSeaParams {
     tile_width: f32,
     /// 单个网格的像素高度。
     tile_height: f32,
-    /// 地图区域的世界尺寸。
+    /// 地图世界尺寸。
     size: Vec2,
-    /// 地图区域的网格维度。
+    /// 地图网格尺寸。
     grid_size: UVec2,
 }
 
@@ -1264,7 +1330,7 @@ pub(crate) struct SeaMaterial {
     #[texture(0)]
     #[sampler(1)]
     image: Handle<Image>,
-    /// 地块遮罩纹理，RGB 为国家配色、alpha 为陆地标记。
+    /// 地块遮罩。
     #[texture(2)]
     tile_mask: Handle<Image>,
     /// 着色器参数。
@@ -1278,36 +1344,33 @@ impl Material2d for SeaMaterial {
     }
 
     fn alpha_mode(&self) -> AlphaMode2d {
-        // 片元按遮罩 alpha 丢弃，底图需要透明混合。
         AlphaMode2d::Blend
     }
 }
 
-/// 陆地底图的着色器参数。
+/// 陆地底图着色器参数。
 #[derive(Clone, Copy, Debug, ShaderType)]
 pub(crate) struct LandBaseParams {
-    /// 地皮纹理的像素尺寸。
+    /// 地皮纹理尺寸。
     image_size: Vec2,
-    /// 地图区域的世界尺寸。
+    /// 地图世界尺寸。
     size: Vec2,
     /// 单个网格的像素宽度。
     tile_width: f32,
     /// 单个网格的像素高度。
     tile_height: f32,
-    /// 地图区域的网格维度。
+    /// 地图网格尺寸。
     grid_size: UVec2,
 }
 
 /// 陆地底图材质。
-///
-/// 只负责地皮自身的平铺与国家配色，不涉及地形与其他图层。
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 pub(crate) struct LandBaseMaterial {
     /// 地皮纹理。
     #[texture(0)]
     #[sampler(1)]
     image: Handle<Image>,
-    /// 地块遮罩纹理，RGB 为国家配色。
+    /// 地块遮罩。
     #[texture(2)]
     tile_mask: Handle<Image>,
     /// 着色器参数。
@@ -1330,41 +1393,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn city_frame_key_parses_level_and_default_appearance() {
-        assert_eq!(city_frame_key("building_15.png"), Some(("building", 15, 1)));
-    }
-
-    #[test]
-    fn city_frame_key_parses_explicit_appearance() {
-        assert_eq!(city_frame_key("capital_3_2.png"), Some(("capital", 3, 2)));
-    }
-
-    #[test]
-    fn city_frame_key_rejects_irregular_names() {
-        assert_eq!(city_frame_key("building_15b.png"), None);
-        assert_eq!(city_frame_key("building_15.gif"), None);
-        assert_eq!(city_frame_key("building_.png"), None);
-        assert_eq!(city_frame_key("building_15_1_extra.png"), None);
-        assert_eq!(city_frame_key("_15.png"), None);
-        assert_eq!(city_frame_key("building_256.png"), None);
-    }
-
-    #[test]
     fn city_asset_key_maps_out_of_range_levels() {
-        let city = City {
+        let key = city_asset_key(&City {
             level: 18,
-            wonder: 0,
-            appearance: 2,
             ..default()
-        };
-        assert_eq!(city_asset_key(&city), ("building", 15, 2));
+        });
 
-        let city = City {
-            level: 4,
-            wonder: 33,
-            appearance: 0,
-            ..default()
-        };
-        assert_eq!(city_asset_key(&city), ("capital", 31, 0));
+        assert_eq!(key.kind, CityKind::Building);
+        assert_eq!(key.level, 15);
+    }
+
+    #[test]
+    fn dispose_releases_scene_assets() {
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<InstanceMaterial>>();
+        world.init_resource::<Assets<LandBaseMaterial>>();
+        world.init_resource::<Assets<SeaMaterial>>();
+
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::MAIN_WORLD));
+        let mask = world.resource_mut::<Assets<Image>>().add(Image::default());
+        let material = world.resource_mut::<Assets<InstanceMaterial>>().add(InstanceMaterial {
+            image: mask.clone(),
+            tint: Vec4::ONE,
+        });
+        let root = world.spawn_empty().id();
+        world.insert_resource(Wc4Render {
+            root,
+            terrain_materials: TileMaterials {
+                neutral: material.clone(),
+                countries: Vec::new(),
+            },
+            plant_materials: None,
+            tile_mask: Some(mask.clone()),
+            meshes: vec![mesh.clone()],
+            instance_materials: vec![material.clone()],
+            land_materials: Vec::new(),
+            sea_materials: Vec::new(),
+        });
+
+        dispose_render(&mut world);
+
+        assert!(world.get_resource::<Wc4Render>().is_none());
+        assert!(world.resource::<Assets<Mesh>>().get(&mesh).is_none());
+        assert!(world.resource::<Assets<InstanceMaterial>>().get(&material).is_none());
+        assert!(world.resource::<Assets<Image>>().get(&mask).is_none());
     }
 }

@@ -13,6 +13,7 @@ use crate::camera::MapCamera;
 
 pub(crate) use inspector::{pointer_released, update_tile_details, write_fields_from_text};
 pub(crate) use status::update_status;
+pub(crate) use viewport::sync_hide_city_names_toggle;
 pub(crate) use workspace::{
     close_dialogs_on_workspace_change, filter_stage_browser, handle_file_drop, handle_window_close,
     populate_recent_dialog, populate_stage_browser, sync_dirty_dialog, sync_notice_dialog,

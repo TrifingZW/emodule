@@ -6,7 +6,7 @@ use bevy::{
     ui_widgets::{Activate, ValueChange},
 };
 
-use crate::wc4::StageDocument;
+use crate::{wc4::StageDocument, workspace::EditorSettings};
 
 /// 视口工具栏中选中的编辑工具。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -140,6 +140,10 @@ pub(crate) fn sync_details_revision(
 #[derive(Component, Clone, Copy, Default)]
 pub(crate) struct ToolButton(pub(crate) Tool);
 
+/// 标记远景隐藏城市名称复选框。
+#[derive(Component, Clone, Copy, Default)]
+pub(crate) struct HideCityNamesToggle;
+
 /// 标记状态栏文本。
 #[derive(Component, Clone, Default)]
 pub(crate) struct StatusText;
@@ -181,6 +185,14 @@ pub(crate) fn on_province_change(change: On<ValueChange<bool>>, mut state: ResMu
 /// 更新国界可见性。
 pub(crate) fn on_country_change(change: On<ValueChange<bool>>, mut state: ResMut<EditorState>) {
     state.show_countries = change.value;
+}
+
+/// 更新城市名称远景隐藏设置。
+pub(crate) fn on_hide_city_names_change(
+    change: On<ValueChange<bool>>,
+    mut settings: ResMut<EditorSettings>,
+) {
+    settings.hide_city_names_when_zoomed_out = change.value;
 }
 
 #[cfg(test)]

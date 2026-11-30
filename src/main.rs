@@ -87,6 +87,7 @@ fn main() {
                 ui::sync_welcome_overlay,
                 ui::sync_dirty_dialog,
                 ui::sync_notice_dialog,
+                ui::sync_hide_city_names_toggle,
                 ui::filter_stage_browser,
                 ui::populate_stage_browser,
                 ui::populate_recent_dialog,

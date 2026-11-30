@@ -68,6 +68,9 @@ pub(crate) struct EditorSettings {
     /// 图集画质偏好。
     #[serde(default)]
     pub(crate) atlas_quality: AtlasQuality,
+    /// 视角拉远后隐藏城市名称。
+    #[serde(default)]
+    pub(crate) hide_city_names_when_zoomed_out: bool,
     /// 最近工作区。
     #[serde(default)]
     pub(crate) workspaces: Vec<WorkspaceRecord>,
@@ -80,6 +83,7 @@ impl Default for EditorSettings {
             last_workspace: None,
             language: default_language(),
             atlas_quality: AtlasQuality::default(),
+            hide_city_names_when_zoomed_out: false,
             workspaces: Vec::new(),
         }
     }
@@ -258,5 +262,13 @@ mod tests {
 
         assert_eq!(parsed.language, "cn");
         assert_eq!(parsed.atlas_quality, AtlasQuality::Auto);
+        assert!(!parsed.hide_city_names_when_zoomed_out);
+    }
+
+    #[test]
+    fn missing_hide_city_names_setting_defaults_to_visible() {
+        let settings: EditorSettings = toml::from_str("language = \"cn\"").unwrap();
+
+        assert!(!settings.hide_city_names_when_zoomed_out);
     }
 }

@@ -9,17 +9,19 @@ use bevy::{
         tokens,
     },
     prelude::*,
+    ui::Checked,
     ui_widgets::checkbox_self_update,
 };
 
 use crate::{
     camera::{MapViewport, pan_camera, zoom_camera},
     state::{
-        Tool, ToolButton, on_country_change, on_grid_change, on_line_width_change,
-        on_province_change, on_tool_activate,
+        HideCityNamesToggle, Tool, ToolButton, on_country_change, on_grid_change,
+        on_hide_city_names_change, on_line_width_change, on_province_change, on_tool_activate,
     },
     ui::BORDER_RADIUS,
     wc4::selection::select_tile_on_click,
+    workspace::EditorSettings,
 };
 
 use super::{BORDER_WIDTH, CONTROL_GAP, SPACE_LG, SPACE_MD, SPACE_SM, VIEWPORT_INSET};
@@ -120,7 +122,35 @@ fn viewport_toolbar() -> impl Scene {
             }
             on(checkbox_self_update)
             on(on_line_width_change)
+            --
+            @FeathersCheckbox {
+                @caption: bsn! { @caption("远景隐藏城市名") },
+            }
+            HideCityNamesToggle
+            on(checkbox_self_update)
+            on(on_hide_city_names_change)
         ]
+    }
+}
+
+/// 按设置同步远景隐藏城市名称复选框的选中状态。
+pub(crate) fn sync_hide_city_names_toggle(
+    settings: Option<Res<EditorSettings>>,
+    toggles: Query<(Entity, Has<Checked>), With<HideCityNamesToggle>>,
+    mut commands: Commands,
+) {
+    let hidden = settings.is_some_and(|settings| settings.hide_city_names_when_zoomed_out);
+
+    for (entity, checked) in &toggles {
+        match (hidden, checked) {
+            (true, false) => {
+                commands.entity(entity).insert(Checked);
+            }
+            (false, true) => {
+                commands.entity(entity).remove::<Checked>();
+            }
+            _ => {}
+        }
     }
 }
 

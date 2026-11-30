@@ -86,10 +86,11 @@ cargo run --features dev -- "D:/WorkSpace/apk" stage/conquest5.btl
 
 ## 设置
 
-最近工作区、上次场景、语言与图集画质保存在用户配置目录：
+最近工作区、上次场景、语言、图集画质与城市名称显示保存在用户配置目录：
 
 ```text
 %APPDATA%/TrifingZW/emodule/config/settings.toml
 ```
 
-设置使用原子写入；损坏的配置会备份后重置。编辑器不会向 MOD 目录写入会话元数据。
+- `hide_city_names_when_zoomed_out`：视角拉远后隐藏城市名称（默认始终显示）。也可在视口工具栏勾选“远景隐藏城市名”即时切换。
+- 设置使用原子写入；损坏的配置会备份后重置。编辑器不会向 MOD 目录写入会话元数据。

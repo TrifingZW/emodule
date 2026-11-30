@@ -30,7 +30,7 @@ use crate::{
         resource::{Atlas, CityKey, CityKind, EditorFallback, ImageFrame, TextureImage, Wc4Assets},
         tile::{grid_position, tile_summary, water_at},
     },
-    workspace::CityNamesRevision,
+    workspace::{CityNamesRevision, EditorSettings},
 };
 
 /// 陆地底图的深度。
@@ -59,7 +59,7 @@ pub(crate) const Z_PROVINCE_BOUNDARIES: f32 = 4.75;
 const CITY_LABEL_OFFSET: f32 = 50.0;
 /// 城市名称的字号（逻辑像素）。
 const CITY_LABEL_FONT_SIZE: f32 = 16.0;
-/// 超过该缩放级别时隐藏城市名称，避免远景下标签互相遮挡。
+/// 开启远景隐藏后，超过该缩放级别隐藏城市名称，避免标签互相遮挡。
 const CITY_LABEL_MAX_ZOOM: f32 = 6.0;
 /// 相机取景时在地图四周保留的边距。
 const CAMERA_FIT_MARGIN: f32 = 1.08;
@@ -1157,22 +1157,34 @@ fn city_asset_key(city: &City) -> CityKey {
     }
 }
 
-/// 随相机缩放保持城市名称的可读尺寸。
+/// 随相机缩放保持城市名称的可读尺寸；默认在任意缩放下显示。
 pub(crate) fn update_city_label_scale(
     camera: Single<&Projection, With<MapCamera>>,
+    settings: Option<Res<EditorSettings>>,
     mut labels: Query<&mut Transform, With<CityName>>,
 ) {
     let Projection::Orthographic(orthographic) = camera.into_inner() else {
         return;
     };
-    let scale = if orthographic.scale <= CITY_LABEL_MAX_ZOOM {
-        orthographic.scale.max(1.0)
-    } else {
-        0.0
-    };
+    let hide = settings.is_some_and(|settings| settings.hide_city_names_when_zoomed_out);
+    let scale = city_label_scale(orthographic.scale, hide);
 
     for mut transform in &mut labels {
         transform.scale = Vec3::splat(scale);
+    }
+}
+
+/// 返回城市名称的显示比例，比例为零时表示隐藏名称。
+///
+/// `hide_when_zoomed_out` 为真时，超过 [`CITY_LABEL_MAX_ZOOM`] 的远景缩放隐藏名称。
+fn city_label_scale(orthographic_scale: f32, hide_when_zoomed_out: bool) -> f32 {
+    if !orthographic_scale.is_finite() {
+        return 0.0;
+    }
+    if hide_when_zoomed_out && orthographic_scale > CITY_LABEL_MAX_ZOOM {
+        0.0
+    } else {
+        orthographic_scale.max(1.0)
     }
 }
 
@@ -1401,6 +1413,23 @@ mod tests {
 
         assert_eq!(key.kind, CityKind::Building);
         assert_eq!(key.level, 15);
+    }
+
+    #[test]
+    fn city_label_scale_keeps_names_visible_by_default() {
+        assert_eq!(city_label_scale(0.5, false), 1.0);
+        assert_eq!(city_label_scale(1.0, false), 1.0);
+        assert_eq!(city_label_scale(CITY_LABEL_MAX_ZOOM, false), CITY_LABEL_MAX_ZOOM);
+        assert_eq!(city_label_scale(CITY_LABEL_MAX_ZOOM * 4.0, false), CITY_LABEL_MAX_ZOOM * 4.0);
+    }
+
+    #[test]
+    fn city_label_scale_hides_names_when_requested() {
+        assert_eq!(city_label_scale(CITY_LABEL_MAX_ZOOM, true), CITY_LABEL_MAX_ZOOM);
+        assert_eq!(city_label_scale(CITY_LABEL_MAX_ZOOM + 0.01, true), 0.0);
+        assert_eq!(city_label_scale(1.0, true), 1.0);
+        assert_eq!(city_label_scale(f32::INFINITY, true), 0.0);
+        assert_eq!(city_label_scale(f32::NAN, false), 0.0);
     }
 
     #[test]

@@ -15,14 +15,15 @@ use bevy::{
 };
 
 use crate::{
-    camera::{CameraZoom, MAX_ZOOM, MIN_ZOOM, MapCamera, MapViewport},
+    camera::{CameraZoom, MAX_ZOOM, MIN_ZOOM, MapCamera, MapViewport, view_scale},
     font::EditorFont,
     state::SelectedTile,
     wc4::{
         bin::Bin,
         btl::Btl,
-        btl_data::{City, Country},
+        btl_data::{Army, City, Country},
         document::StageDocument,
+        flag::{FlagTokenAssets, FlagTokenBundle, flag_token_bundles},
         grid::{
             GRID_HEIGHT, GRID_WIDTH, cursor_to_grid, grid_to_world, grid_world_size, index_to_grid,
         },
@@ -39,6 +40,8 @@ const Z_LAND_BASE: f32 = -10.0;
 const Z_SEA_BASE: f32 = -9.0;
 /// 城市精灵的深度。
 const Z_CITY: f32 = 5.0;
+/// 军队旗帜令牌的深度。
+const Z_ARMY: f32 = 6.0;
 /// 选中地块标记的深度。
 const Z_TILE_SELECTION: f32 = 10.0;
 /// 地块指示图标的深度。
@@ -120,6 +123,13 @@ pub(crate) struct SelectionMarker;
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileObject {
     /// 所属地块的网格坐标。
+    pub(crate) grid: IVec2,
+}
+
+/// 标记某支军队的渲染实体。
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArmyObject {
+    /// 军队所在的地块坐标。
     pub(crate) grid: IVec2,
 }
 
@@ -395,6 +405,7 @@ pub(crate) fn spawn_wc4_map(
     commands.spawn_batch(plant_batch);
 
     spawn_cities(&mut commands, &document, &assets, &font, root);
+    spawn_armies(&mut commands, &document, &assets, &owners, root);
     commands.spawn((
         TileCursor,
         ChildOf(root),
@@ -415,11 +426,12 @@ pub(crate) fn spawn_wc4_map(
     ));
 
     info!(
-        "WC4 地图已生成: {}×{}，{} 个地形网格，{} 个城市，{} 个国家，{} 个有归属地块",
+        "WC4 地图已生成: {}×{}，{} 个地形网格，{} 个城市，{} 支军队，{} 个国家，{} 个有归属地块",
         document.btl.master.map_width,
         document.btl.master.map_height,
         tile_count,
         document.btl.city_vec.len(),
+        document.btl.army_vec.len(),
         document.btl.country_vec.len(),
         owners.owned()
     );
@@ -976,6 +988,96 @@ fn city_sprite_bundle(
     ))
 }
 
+/// 军队令牌渲染共用的图集与地图数据。
+struct ArmyScene<'a> {
+    /// 场景数据。
+    btl: &'a Btl,
+    /// 旗帜令牌图集。
+    tokens: FlagTokenAssets<'a>,
+    /// 地图区域内的地块归属。
+    owners: &'a TileOwners,
+    /// 世界地图宽度。
+    width: usize,
+}
+
+impl<'a> ArmyScene<'a> {
+    /// 构建军队渲染上下文。
+    fn new(btl: &'a Btl, bin: &Bin, assets: &'a Wc4Assets, owners: &'a TileOwners) -> Option<Self> {
+        let width = usize::try_from(bin.info.width).ok().filter(|width| *width > 0)?;
+
+        Some(Self {
+            btl,
+            tokens: FlagTokenAssets::new(assets),
+            owners,
+            width,
+        })
+    }
+
+    /// 返回军队所在的地块坐标。
+    fn grid(&self, army: &Army) -> Option<IVec2> {
+        let index = usize::try_from(army.coordinate).ok()?;
+        let map = index_to_grid(index, self.width);
+
+        grid_position(&self.btl.master, map)
+    }
+
+    /// 返回地块归属的国家。
+    fn owner(&self, grid: IVec2) -> Option<&'a Country> {
+        let owner = self.owners.get(grid)?;
+
+        self.btl.country_vec.get(usize::from(owner))
+    }
+
+    /// 构建指定地块上的军队旗帜令牌。
+    fn bundles(&self, grid: IVec2, root: Entity) -> Vec<FlagTokenBundle> {
+        flag_token_bundles(
+            self.tokens,
+            self.owner(grid),
+            grid_to_world(grid.x, grid.y),
+            army_token_z(self.btl, grid),
+            root,
+        )
+    }
+}
+
+/// 生成地图上的全部军队令牌。
+fn spawn_armies(
+    commands: &mut Commands,
+    document: &StageDocument,
+    assets: &Wc4Assets,
+    owners: &TileOwners,
+    root: Entity,
+) {
+    let Some(scene) = ArmyScene::new(&document.btl, &document.bin, assets, owners) else {
+        return;
+    };
+
+    for army in &document.btl.army_vec {
+        let Some(grid) = scene.grid(army) else {
+            continue;
+        };
+
+        spawn_army_tokens(commands, &scene, grid, root);
+    }
+}
+
+/// 生成指定地块上的全部军队令牌。
+fn spawn_army_tokens(commands: &mut Commands, scene: &ArmyScene, grid: IVec2, root: Entity) {
+    for bundle in scene.bundles(grid, root) {
+        commands.spawn(bundle).insert(ArmyObject {
+            grid,
+        });
+    }
+}
+
+/// 返回军队令牌在指定地块上的深度。
+fn army_token_z(btl: &Btl, grid: IVec2) -> f32 {
+    let row = btl.master.map_capture_y.saturating_add(grid.y) as f32;
+    let column = btl.master.map_capture_x.saturating_add(grid.x) as f32;
+
+    Z_ARMY + row * Z_ROW_BIAS + column * Z_COLUMN_BIAS
+}
+
 /// 重建被编辑过的地块的渲染实体。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn refresh_tiles(
@@ -988,6 +1090,7 @@ pub(crate) fn refresh_tiles(
     mut images: ResMut<Assets<Image>>,
     objects: Query<(Entity, &TileObject, Option<&Mesh2d>)>,
     cities: Query<(Entity, &CityObject)>,
+    armies: Query<(Entity, &ArmyObject)>,
     mut commands: Commands,
 ) {
     if dirty.0.is_empty() {
@@ -1013,6 +1116,12 @@ pub(crate) fn refresh_tiles(
             render.meshes.retain(|handle| handle.id() != mesh.id());
         }
         commands.entity(entity).try_despawn();
+    }
+
+    for (entity, army) in &armies {
+        if grids.contains(&army.grid) {
+            commands.entity(entity).try_despawn();
+        }
     }
 
     let scene = TileScene {
@@ -1057,6 +1166,10 @@ pub(crate) fn refresh_tiles(
         let existing =
             cities.iter().map(|(entity, city)| ((city.index, city.part), entity)).collect();
         refresh_cities(&mut commands, &city_scene, &grids, &existing, root);
+    }
+
+    if let Some(army_scene) = ArmyScene::new(&document.btl, &document.bin, assets, &owners) {
+        refresh_armies(&mut commands, &army_scene, &grids, root);
     }
 
     if let Some(mask) = &render.tile_mask {
@@ -1136,6 +1249,25 @@ fn refresh_city(
     }
 }
 
+/// 重建指定地块上的军队令牌。
+fn refresh_armies(
+    commands: &mut Commands,
+    scene: &ArmyScene,
+    grids: &HashSet<IVec2>,
+    root: Entity,
+) {
+    for army in scene.btl.army_vec.iter() {
+        let Some(grid) = scene.grid(army) else {
+            continue;
+        };
+        if !grids.contains(&grid) {
+            continue;
+        }
+
+        spawn_army_tokens(commands, scene, grid, root);
+    }
+}
+
 /// 返回城市使用的图集键。
 fn city_asset_key(city: &City) -> CityKey {
     let (kind, level) = if city.wonder == 0 {
@@ -1184,7 +1316,7 @@ fn city_label_scale(orthographic_scale: f32, hide_when_zoomed_out: bool) -> f32 
     if hide_when_zoomed_out && orthographic_scale > CITY_LABEL_MAX_ZOOM {
         0.0
     } else {
-        orthographic_scale.max(1.0)
+        view_scale(orthographic_scale)
     }
 }
 
@@ -1430,6 +1562,75 @@ mod tests {
         assert_eq!(city_label_scale(1.0, true), 1.0);
         assert_eq!(city_label_scale(f32::INFINITY, true), 0.0);
         assert_eq!(city_label_scale(f32::NAN, false), 0.0);
+    }
+
+    #[test]
+    fn army_scene_maps_world_coordinates_to_grids() {
+        let mut btl = test_btl();
+        btl.master.map_width = 2;
+        btl.master.map_height = 2;
+        btl.army_vec = vec![
+            Army {
+                coordinate: 5,
+                ..default()
+            },
+            Army {
+                coordinate: -1,
+                ..default()
+            },
+        ];
+        let bin = Bin {
+            info: crate::wc4::bin::BinInfo {
+                width: 4,
+                height: 4,
+                ..default()
+            },
+            topographies: vec![crate::wc4::bin::Topography::default(); 16],
+            trailing: Vec::new(),
+        };
+        let owners = TileOwners::resolve(&btl, &bin);
+        let assets = test_assets();
+        let scene = ArmyScene::new(&btl, &bin, &assets, &owners).unwrap();
+
+        assert_eq!(scene.grid(&btl.army_vec[0]), Some(IVec2::new(1, 1)));
+        assert_eq!(scene.grid(&btl.army_vec[1]), None);
+    }
+
+    fn test_btl() -> Btl {
+        Btl {
+            master: crate::wc4::btl_data::Master {
+                map_width: 1,
+                map_height: 1,
+                total_tiles: 1,
+                ..default()
+            },
+            country_vec: vec![Country {
+                country: 5,
+                ..default()
+            }],
+            province_vec: vec![0],
+            belong_vec: vec![0],
+            ..default()
+        }
+    }
+
+    fn test_assets() -> Wc4Assets {
+        Wc4Assets {
+            terrain: Atlas {
+                image: Handle::default(),
+                terrain_frames: HashMap::new(),
+                texture_size: Vec2::ONE,
+            },
+            plant: None,
+            buildings: None,
+            flags: None,
+            battle: None,
+            city_frames: HashMap::new(),
+            city_names: crate::wc4::config::CityNames::default(),
+            maps: crate::workspace::catalog::MapCatalog::default(),
+            land: None,
+            sea: None,
+        }
     }
 
     #[test]

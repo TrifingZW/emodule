@@ -40,7 +40,7 @@ use crate::{
         DirtyTiles, Wc4Assets, Wc4MapSpawned,
         document::StageDocument,
         render::{StageRoot, dispose_render},
-        resource::{Atlas, TextureImage, dispose_workspace_assets},
+        resource::{Atlas, SpriteSheet, TextureImage, dispose_workspace_assets},
     },
 };
 
@@ -799,6 +799,8 @@ fn poll_workspace_task(
                 terrain,
                 plant,
                 buildings,
+                flags,
+                battle,
                 city_frames,
                 land,
                 sea,
@@ -811,6 +813,8 @@ fn poll_workspace_task(
                 terrain,
                 plant,
                 buildings,
+                flags,
+                battle,
                 city_frames,
                 city_names,
                 maps,
@@ -935,6 +939,8 @@ fn build_assets(
     terrain: assets::PreparedAtlas,
     plant: Option<assets::PreparedAtlas>,
     buildings: Option<assets::PreparedAtlas>,
+    flags: Option<assets::PreparedAtlas>,
+    battle: Option<assets::PreparedAtlas>,
     city_frames: std::collections::HashMap<crate::wc4::CityKey, crate::wc4::ImageFrame>,
     city_names: crate::wc4::config::CityNames,
     maps: MapCatalog,
@@ -946,6 +952,8 @@ fn build_assets(
         terrain: convert_atlas(terrain, images),
         plant: plant.map(|atlas| convert_atlas(atlas, images)),
         buildings: buildings.map(|atlas| convert_atlas(atlas, images)),
+        flags: flags.map(|atlas| convert_sheet(atlas, images)),
+        battle: battle.map(|atlas| convert_sheet(atlas, images)),
         city_frames,
         city_names,
         maps,
@@ -966,6 +974,14 @@ fn convert_atlas(prepared: assets::PreparedAtlas, images: &mut Assets<Image>) ->
         image: images.add(prepared.image.image),
         terrain_frames: prepared.terrain_frames,
         texture_size: prepared.image.size,
+    }
+}
+
+/// 将准备图集转换为按名称取帧的精灵图集。
+fn convert_sheet(prepared: assets::PreparedAtlas, images: &mut Assets<Image>) -> SpriteSheet {
+    SpriteSheet {
+        image: images.add(prepared.image.image),
+        frames: prepared.frames,
     }
 }
 

@@ -70,6 +70,10 @@ pub(crate) struct PreparedWorkspace {
     pub(crate) plant: Option<PreparedAtlas>,
     /// 建筑图集。
     pub(crate) buildings: Option<PreparedAtlas>,
+    /// 军队旗帜图集。
+    pub(crate) flags: Option<PreparedAtlas>,
+    /// 战斗界面图集。
+    pub(crate) battle: Option<PreparedAtlas>,
     /// 城市外观帧。
     pub(crate) city_frames: HashMap<CityKey, ImageFrame>,
     /// MOD 陆地底图。
@@ -172,6 +176,30 @@ pub(crate) fn prepare_workspace(
         settings.atlas_quality,
         &mut warnings,
     );
+    let flags = load_optional_atlas(
+        &workspace,
+        &terrain_xml,
+        &["image/image_flags_hd", "image_flags_hd", "image/image_flags", "image_flags"],
+        settings.atlas_quality,
+        &mut warnings,
+    );
+    let battle = load_optional_atlas(
+        &workspace,
+        &terrain_xml,
+        &["battleres_hd", "image/battleres_hd", "battleres", "image/battleres"],
+        settings.atlas_quality,
+        &mut warnings,
+    );
+
+    match (&flags, &battle) {
+        (None, None) => {
+            warnings.push("未找到军队旗帜与战斗图集，军队将不会显示".to_owned());
+        }
+        (None, Some(_)) => {
+            warnings.push("未找到军队旗帜图集，军队将仅显示国家色圆环".to_owned());
+        }
+        _ => {}
+    }
 
     let city_frames =
         buildings.as_ref().map(|atlas| city_frames_from_atlas(&atlas.frames)).unwrap_or_default();
@@ -206,6 +234,12 @@ pub(crate) fn prepare_workspace(
     if let Some(buildings) = &buildings {
         summary.push(format!("建筑图集: {}", buildings.image.source));
     }
+    if let Some(flags) = &flags {
+        summary.push(format!("旗帜图集: {}", flags.image.source));
+    }
+    if let Some(battle) = &battle {
+        summary.push(format!("战斗图集: {}", battle.image.source));
+    }
 
     Ok(PreparedWorkspace {
         workspace,
@@ -215,6 +249,8 @@ pub(crate) fn prepare_workspace(
         terrain,
         plant,
         buildings,
+        flags,
+        battle,
         city_frames,
         land,
         sea,
@@ -367,13 +403,14 @@ fn load_atlas(
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{stem}.png"));
-        let texture_path = match resolve_texture(workspace, &texture_name) {
-            Ok(path) => path,
-            Err(error) => {
-                warnings.push(error.to_string());
-                continue;
-            }
-        };
+        let texture_path =
+            match resolve_texture(workspace, xml_path.parent().as_ref(), &texture_name) {
+                Ok(path) => path,
+                Err(error) => {
+                    warnings.push(error.to_string());
+                    continue;
+                }
+            };
         let Some(texture_path) = texture_path else {
             warnings.push(format!("图集 {xml_path} 声明的纹理 {texture_name} 未找到"));
             continue;
@@ -415,14 +452,40 @@ fn load_atlas(
 }
 
 /// 解析图集声明的纹理文件。
-fn resolve_texture(workspace: &Workspace, name: &str) -> Result<Option<RelPath>, WorkspaceError> {
+///
+/// 纹理名称优先相对 XML 所在目录解析，其次回退到资源根，以兼容
+/// 将图集 XML 与纹理放在 `image/` 等子目录的 MOD。
+fn resolve_texture(
+    workspace: &Workspace,
+    base: Option<&RelPath>,
+    name: &str,
+) -> Result<Option<RelPath>, WorkspaceError> {
     let name = name.replace('\\', "/");
-    let path = RelPath::parse(&name).map_err(|error| WorkspaceError::new(error.to_string()))?;
+    let mut bases = Vec::new();
+
+    if let Some(base) = base
+        && let Ok(path) = RelPath::parse(&format!("{}/{name}", base.display()))
+    {
+        bases.push(path);
+    }
+    bases.push(RelPath::parse(&name).map_err(|error| WorkspaceError::new(error.to_string()))?);
+
+    for path in bases {
+        for candidate in texture_candidates(path) {
+            if let Some(found) = workspace.find(&candidate) {
+                return Ok(Some(found));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// 返回纹理路径在常见扩展名之间的候选列表。
+fn texture_candidates(path: RelPath) -> Vec<RelPath> {
     let mut candidates = vec![path.clone()];
 
-    let extension = path.extension();
-
-    match extension.as_deref() {
+    match path.extension().as_deref() {
         Some("png") => {
             candidates.push(path.with_extension("webp"));
             candidates.push(path.with_extension("pkm"));
@@ -437,7 +500,7 @@ fn resolve_texture(workspace: &Workspace, name: &str) -> Result<Option<RelPath>,
         }
         _ => {
             let parent = path.parent();
-            let file_name = path.file_name().unwrap_or(name.as_str());
+            let file_name = path.file_name().unwrap_or_default();
             let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
             for extension in ["webp", "png", "pkm"] {
                 let candidate = parent.as_ref().map_or_else(
@@ -451,13 +514,7 @@ fn resolve_texture(workspace: &Workspace, name: &str) -> Result<Option<RelPath>,
         }
     }
 
-    for candidate in candidates {
-        if let Some(found) = workspace.find(&candidate) {
-            return Ok(Some(found));
-        }
-    }
-
-    Ok(None)
+    candidates
 }
 
 /// 构建图片名称到帧的查找表。
@@ -731,6 +788,41 @@ mod tests {
         assert_eq!(warnings.len(), 1);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn texture_candidates_swap_known_extensions() {
+        let candidates = texture_candidates(RelPath::parse("image/flags.png").unwrap());
+        let names = candidates.iter().map(RelPath::display).collect::<Vec<_>>();
+
+        assert_eq!(names, ["image/flags.png", "image/flags.webp", "image/flags.pkm"]);
+    }
+
+    #[test]
+    fn resolves_textures_relative_to_the_xml_directory() {
+        let (root, workspace) = open("texture-path", &[]);
+        fs::create_dir_all(root.join("assets/image")).unwrap();
+        fs::write(root.join("assets/image/image_flags_hd.webp"), []).unwrap();
+        let xml = RelPath::parse("image/image_flags_hd.xml").unwrap();
+
+        let found = resolve_texture(&workspace, xml.parent().as_ref(), "image_flags_hd.png")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(found.display(), "image/image_flags_hd.webp");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sample_workspace_loads_army_atlases_when_configured() {
+        let Ok(path) = std::env::var("EMODULE_SAMPLE_WORKSPACE") else {
+            return;
+        };
+        let prepared = prepare_workspace(Path::new(&path), &EditorSettings::default()).unwrap();
+
+        assert!(prepared.flags.is_some(), "sample workspace must provide army flags");
+        assert!(prepared.battle.is_some(), "sample workspace must provide battle decorations");
     }
 
     #[test]

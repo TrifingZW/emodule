@@ -91,6 +91,15 @@ pub(crate) struct TextureImage {
     pub(crate) size: Vec2,
 }
 
+/// 按名称取帧的精灵图集。
+#[derive(Clone)]
+pub(crate) struct SpriteSheet {
+    /// 图集纹理。
+    pub(crate) image: Handle<Image>,
+    /// 图片名称到帧的查找表。
+    pub(crate) frames: HashMap<String, ImageFrame>,
+}
+
 /// 城市精灵类别。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum CityKind {
@@ -120,6 +129,10 @@ pub(crate) struct Wc4Assets {
     pub(crate) plant: Option<Atlas>,
     /// 建筑图集。
     pub(crate) buildings: Option<Atlas>,
+    /// 军队旗帜图集。
+    pub(crate) flags: Option<SpriteSheet>,
+    /// 战斗界面图集，提供军队圆环等装饰。
+    pub(crate) battle: Option<SpriteSheet>,
     /// 城市外观帧。
     pub(crate) city_frames: HashMap<CityKey, ImageFrame>,
     /// 城市名称。
@@ -140,6 +153,8 @@ pub(crate) fn dispose_workspace_assets(world: &mut World) {
         terrain,
         plant,
         buildings,
+        flags,
+        battle,
         land,
         sea,
         ..
@@ -154,6 +169,9 @@ pub(crate) fn dispose_workspace_assets(world: &mut World) {
     images.remove(&terrain.image);
     for atlas in [plant, buildings].into_iter().flatten() {
         images.remove(&atlas.image);
+    }
+    for sheet in [flags, battle].into_iter().flatten() {
+        images.remove(&sheet.image);
     }
     for texture in [land, sea].into_iter().flatten() {
         images.remove(&texture.image);
@@ -203,13 +221,22 @@ mod tests {
         }
     }
 
+    fn sheet(image: Handle<Image>) -> SpriteSheet {
+        SpriteSheet {
+            image,
+            frames: HashMap::new(),
+        }
+    }
+
     #[test]
     fn disposes_workspace_images() {
         let mut world = World::new();
         world.init_resource::<Assets<Image>>();
-        let (terrain, plant, land) = {
+        let (terrain, plant, land, flags, battle) = {
             let mut images = world.resource_mut::<Assets<Image>>();
             (
+                images.add(Image::default()),
+                images.add(Image::default()),
                 images.add(Image::default()),
                 images.add(Image::default()),
                 images.add(Image::default()),
@@ -219,6 +246,8 @@ mod tests {
             terrain: atlas(terrain.clone()),
             plant: Some(atlas(plant.clone())),
             buildings: None,
+            flags: Some(sheet(flags.clone())),
+            battle: Some(sheet(battle.clone())),
             city_frames: HashMap::new(),
             city_names: CityNames::default(),
             maps: MapCatalog::default(),
@@ -235,6 +264,8 @@ mod tests {
         let images = world.resource::<Assets<Image>>();
         assert!(images.get(&terrain).is_none());
         assert!(images.get(&plant).is_none());
+        assert!(images.get(&flags).is_none());
+        assert!(images.get(&battle).is_none());
         assert!(images.get(&land).is_none());
     }
 }

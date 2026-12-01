@@ -57,6 +57,17 @@ const ZOOM_SMOOTHING: f32 = 15.0;
 /// 缩放与目标的差值低于该阈值时直接对齐，避免无意义的持续更新。
 const ZOOM_SNAP_EPSILON: f32 = 1e-4;
 
+/// 返回世界对象在指定正交缩放下保持屏幕尺寸所需的缩放。
+///
+/// 近距离缩放时保持原始世界尺寸，远距离缩放时按比例放大以抵消相机缩小。
+pub(crate) fn view_scale(orthographic_scale: f32) -> f32 {
+    if orthographic_scale.is_finite() {
+        orthographic_scale.max(1.0)
+    } else {
+        1.0
+    }
+}
+
 /// 按住鼠标中键或右键拖拽时平移地图相机。
 pub(crate) fn pan_camera(
     drag: On<PointerDrag>,
@@ -198,5 +209,13 @@ mod tests {
         assert_eq!(zoom_amount(MouseScrollUnit::Pixel, 0.0), None);
         assert_eq!(zoom_amount(MouseScrollUnit::Line, f32::NAN), None);
         assert_eq!(zoom_amount(MouseScrollUnit::Pixel, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn view_scale_only_compensates_zoom_out() {
+        assert_eq!(view_scale(0.5), 1.0);
+        assert_eq!(view_scale(1.0), 1.0);
+        assert_eq!(view_scale(4.0), 4.0);
+        assert_eq!(view_scale(f32::NAN), 1.0);
     }
 }

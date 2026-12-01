@@ -20,6 +20,8 @@ apk/
    ├─ terrain_hd.webp
    ├─ plant_hd.xml / plant_hd.png
    ├─ buildings_hd.xml / buildings_hd.webp
+   ├─ image/image_flags_hd.xml / image_flags_hd.webp
+   ├─ battleres_hd.xml / battleres_hd.png
    ├─ stringtable_cn.ini
    ├─ map_land@2x.pkm
    └─ map_sea@2x.pkm
@@ -35,6 +37,7 @@ apk/
 可选资源：
 
 - `plant_hd.xml`、`buildings_hd.xml`：缺失时分别丢失植被或城市精灵
+- `image/image_flags_hd.xml`、`battleres_hd.xml`：军队以国家旗帜令牌显示；缺失旗帜时仅显示国家色圆环，两者都缺失时不显示军队
 - `stringtable_<lang>.ini`：城市名；支持 UTF-8/GB18030 与 BOM
 - `map_land.png` / `map_sea.png`：编辑器底图覆盖
 - 游戏原版 PKM 底图：`map_land@2x.pkm`、`map_sea@2x.pkm` 会直接解码
@@ -78,6 +81,8 @@ cargo run --features dev -- "D:/WorkSpace/apk" stage/conquest5.btl
 - 支持 `terrain_hd` / `terrain` 等 HD/SD 图集回退与 `.png`/`.webp` 纹理扩展名探测。
 - PKM 底图按 ETC1 解码；不支持的 PKM 格式会回退到编辑器底图。
 - 地图序号为 0 的场景（event、generalstage、warzone 等）使用 `.btl` 内嵌地形；其余场景使用 `def_map.xml` 指向的地图文件（通常 `world.bin`）。
+- 城市、军队等依附对象随地块编辑增量刷新；军队按地块归属显示对应国家的圆形旗帜令牌，无归属的地块不显示令牌，令牌圆环使用该国家的地图配色。
+- 旗帜令牌是独立的渲染概念，可在地图任意位置复用；令牌与城市名称一样按视角缩放补偿，但最大不超过单个地块，远景下不会覆盖多个地块。
 - 城市与军队坐标会按场景范围校验；布局不匹配的旧版场景会被拒绝加载，避免保存时写坏原始数据。
 - 使用编辑器尚未识别的旧版布局的 `.btl` 会在场景浏览器中标记为“旧格式暂不支持”，不会破坏当前场景。
 - 游戏位图字体、战术地图、JSON 全局数据编辑不在当前范围内。

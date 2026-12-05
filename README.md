@@ -67,7 +67,7 @@ cargo run --features dev -- "D:/WorkSpace/apk" stage/conquest5.btl
 快捷键：
 
 - `Ctrl+O`：打开 Workspace
-- `Ctrl+Shift+O`：打开场景浏览器
+- `Ctrl+Shift+O`：打开场景目录（按名称、路径或目录搜索，可仅显示兼容场景）
 - `Ctrl+S`：保存当前场景
 - `Ctrl+W`：关闭 Workspace
 - `F5`：重新加载当前场景

@@ -14,7 +14,7 @@ use bevy::{
     input_focus::InputFocus,
     prelude::*,
     text::EditableText,
-    ui::{Overflow, OverflowAxis},
+    ui::{InteractionDisabled, Overflow, OverflowAxis},
     ui_widgets::{Activate, RequestClose, ScrollArea},
     window::{FileDragAndDrop, WindowCloseRequested},
 };
@@ -48,7 +48,14 @@ pub(crate) struct WelcomeActions;
 
 /// 场景浏览器对话框。
 #[derive(Component, Clone, Default)]
-pub(crate) struct StageBrowser;
+pub(crate) struct StageBrowser {
+    page: usize,
+    pages: usize,
+    supported_only: bool,
+}
+
+/// 每次只创建一页场景行，搜索仍覆盖整个目录。
+const STAGES_PER_PAGE: usize = 20;
 
 /// 场景浏览器搜索框。
 #[derive(Component, Clone, Default)]
@@ -62,9 +69,18 @@ pub(crate) struct StageBrowserList;
 #[derive(Component, Clone, Default)]
 pub(crate) struct StageBrowserCount;
 
-/// 场景浏览器已填充标记。
-#[derive(Component, Clone, Default)]
-pub(crate) struct StageBrowserFilled;
+/// 分页和筛选操作。
+#[derive(Clone, Copy, Default)]
+enum StageBrowserCommand {
+    #[default]
+    Previous,
+    Next,
+    ToggleSupported,
+}
+
+/// 将目录操作关联到按钮实体。
+#[derive(Component, Clone, Copy, Default)]
+pub(crate) struct StageBrowserAction(StageBrowserCommand);
 
 /// 最近工作区列表已填充标记。
 #[derive(Component, Clone, Default)]
@@ -74,7 +90,6 @@ pub(crate) struct RecentFilled;
 #[derive(Component, Clone)]
 struct StageChoice {
     path: RelPath,
-    supported: bool,
 }
 
 /// 最近工作区对话框。
@@ -259,7 +274,7 @@ fn spawn_stage_browser(commands: &mut Commands) {
             @contents: bsn_list! {
                 @FeathersDialogHeader
                 Children [
-                    @caption("打开场景")
+                    @caption("场景目录")
                     --
                     @FeathersDialogClose
                 ]
@@ -272,6 +287,8 @@ fn spawn_stage_browser(commands: &mut Commands) {
                     min_height: px(0),
                 }
                 Children [
+                    @label_dim("按场景名称、路径或目录搜索")
+                    --
                     @FeathersTextInputContainer
                     Node {
                         flex_grow: 0.0,
@@ -285,7 +302,8 @@ fn spawn_stage_browser(commands: &mut Commands) {
                     StageBrowserCount
                     --
                     Node {
-                        height: px(420),
+                        height: px(340),
+                        max_height: vh(46),
                         display: Display::Flex,
                         flex_direction: FlexDirection::Column,
                         overflow: Overflow {
@@ -294,6 +312,7 @@ fn spawn_stage_browser(commands: &mut Commands) {
                         },
                     }
                     ScrollArea
+                    StageBrowserScroll
                     Children [
                         Node {
                             display: Display::Flex,
@@ -305,8 +324,13 @@ fn spawn_stage_browser(commands: &mut Commands) {
                 ]
                 --
                 @FeathersDialogFooter
+                Node { flex_wrap: FlexWrap::Wrap, row_gap: px(SPACE_SM) }
                 Children [
-                    @caption("点击场景以加载")
+                    @browser_action("仅兼容 / 全部", StageBrowserCommand::ToggleSupported)
+                    --
+                    @browser_action("上一页", StageBrowserCommand::Previous)
+                    --
+                    @browser_action("下一页", StageBrowserCommand::Next)
                     --
                     @FeathersButton {
                         @caption: bsn! { @caption("关闭") },
@@ -316,143 +340,170 @@ fn spawn_stage_browser(commands: &mut Commands) {
             }
         }
         on(close_dialog)
-        on(choose_stage)
-        StageBrowser
+        StageBrowser::default()
         ModalDialog
     });
 }
 
-/// 场景场景浏览器出现后填充初始列表。
-pub(crate) fn populate_stage_browser(
-    browsers: Query<Entity, (With<StageBrowser>, Without<StageBrowserFilled>)>,
-    lists: Query<Entity, With<StageBrowserList>>,
-    mut counts: Query<&mut Text, With<StageBrowserCount>>,
-    catalog: Option<Res<WorkspaceCatalog>>,
-    mut commands: Commands,
-) {
-    let (Ok(browser), Ok(list), Some(catalog)) = (browsers.single(), lists.single(), catalog)
-    else {
-        return;
-    };
+/// 标记目录中可滚动的区域，翻页后恢复到顶端。
+#[derive(Component, Clone, Default)]
+pub(crate) struct StageBrowserScroll;
 
-    rebuild_stage_list(&mut commands, list, &catalog, "");
-    if let Ok(mut text) = counts.single_mut() {
-        let unsupported = catalog.stages.iter().filter(|entry| !entry.supported).count();
-        text.0 = format!("共 {} 个场景，{} 个旧格式暂不支持", catalog.stages.len(), unsupported);
+/// 创建可使用键盘激活的目录命令。
+fn browser_action(label: &'static str, action: StageBrowserCommand) -> impl Scene {
+    bsn! {
+        @FeathersButton { @caption: bsn! { @caption(label) } }
+        StageBrowserAction(action)
+        on(change_browser_page)
     }
-    commands.entity(browser).insert(StageBrowserFilled);
 }
 
-/// 重建场景列表。
-fn rebuild_stage_list(
-    commands: &mut Commands,
-    list: Entity,
-    catalog: &WorkspaceCatalog,
+/// 更新目录筛选或页码；页码由当前搜索结果校正。
+fn change_browser_page(
+    activate: On<Activate>,
+    actions: Query<&StageBrowserAction>,
+    mut browser: Single<&mut StageBrowser>,
+) {
+    match actions.get(activate.event_target()).map(|value| value.0) {
+        Ok(StageBrowserCommand::Previous) if browser.page > 0 => browser.page -= 1,
+        Ok(StageBrowserCommand::Next) if browser.page + 1 < browser.pages => browser.page += 1,
+        Ok(StageBrowserCommand::ToggleSupported) => {
+            browser.supported_only = !browser.supported_only;
+            browser.page = 0;
+        }
+        _ => {}
+    }
+}
+
+/// 搜索整个目录，保留目录的自然顺序，并只返回指定页的条目。
+fn stage_page<'a>(
+    stages: &'a [crate::workspace::catalog::StageEntry],
     filter: &str,
-) -> usize {
-    commands.entity(list).despawn_related::<Children>();
-    let filter = filter.trim().to_ascii_lowercase();
-    let matches = catalog
-        .stages
+    supported_only: bool,
+    page: usize,
+) -> (Vec<&'a crate::workspace::catalog::StageEntry>, usize, usize, usize) {
+    let filter = filter.trim().replace('\\', "/").to_lowercase();
+    let matches = stages
         .iter()
         .filter(|entry| {
-            filter.is_empty()
-                || entry.path.display().to_ascii_lowercase().contains(&filter)
-                || entry.name.to_ascii_lowercase().contains(&filter)
-                || entry.category.to_ascii_lowercase().contains(&filter)
-        })
-        .take(2000)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = matches
-        .into_iter()
-        .map(|entry| {
-            let mut label = entry.path.display();
-            if let Some(header) = entry.header {
-                label.push_str(&format!(
-                    "  [v{} map {} {}×{}]",
-                    header.version, header.map_index, header.width, header.height
-                ));
-            }
-            label.push_str(&format!("  {}", format_size(entry.size)));
-            if !entry.supported {
-                label.push_str("  [旧格式暂不支持]");
-            }
-            let text = commands
-                .spawn((
-                    Text::new(label),
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(14.0),
-                        ..default()
-                    },
-                    Pickable::IGNORE,
-                ))
-                .id();
-            let row = commands
-                .spawn((
-                    Node {
-                        min_height: px(28),
-                        display: Display::Flex,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::horizontal(px(SPACE_SM)),
-                        ..default()
-                    },
-                    Pickable::default(),
-                    ThemeBackgroundColor(tokens::PANE_BODY_BG),
-                    StageChoice {
-                        path: entry.path,
-                        supported: entry.supported,
-                    },
-                ))
-                .id();
-            commands.entity(row).add_child(text);
-            row
+            (!supported_only || entry.supported)
+                && (filter.is_empty()
+                    || entry.name.to_lowercase().contains(&filter)
+                    || entry.category.to_lowercase().contains(&filter)
+                    || entry.path.display().to_lowercase().contains(&filter))
         })
         .collect::<Vec<_>>();
-
-    commands.entity(list).add_children(&rows);
-    rows.len()
+    let total = matches.len();
+    let pages = total.div_ceil(STAGES_PER_PAGE).max(1);
+    let page = page.min(pages - 1);
+    let rows = matches.into_iter().skip(page * STAGES_PER_PAGE).take(STAGES_PER_PAGE).collect();
+    (rows, total, page, pages)
 }
 
-/// 将字节数格式化为可读大小。
-fn format_size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{} KB", bytes.div_ceil(1024))
-    }
-}
-
-/// 搜索框变化时筛选场景。
-pub(crate) fn filter_stage_browser(
-    search: Query<&EditableText, (With<StageBrowserSearch>, Changed<EditableText>)>,
+/// 搜索、筛选或翻页时统一更新场景列表与总数。
+pub(crate) fn sync_stage_browser(
+    search: Single<Ref<EditableText>, With<StageBrowserSearch>>,
     catalog: Option<Res<WorkspaceCatalog>>,
-    lists: Query<Entity, With<StageBrowserList>>,
-    browsers: Query<Entity, With<StageBrowser>>,
-    mut counts: Query<&mut Text, With<StageBrowserCount>>,
+    document: Option<Res<StageDocument>>,
+    list: Single<Entity, With<StageBrowserList>>,
+    mut browser: Single<&mut StageBrowser>,
+    mut count: Single<&mut Text, With<StageBrowserCount>>,
+    mut scroll: Single<&mut ScrollPosition, With<StageBrowserScroll>>,
+    controls: Query<(Entity, &StageBrowserAction, Has<InteractionDisabled>)>,
+    mut last_document: Local<Option<u64>>,
     mut commands: Commands,
 ) {
-    let (Ok(text), Some(catalog)) = (search.single(), catalog) else {
+    let Some(catalog) = catalog else {
         return;
     };
-    let Ok(list) = lists.single() else {
+    let revision = document.as_deref().map(|document| document.epoch);
+    let document_changed = *last_document != revision;
+    *last_document = revision;
+    if !search.is_changed() && !browser.is_changed() && !catalog.is_changed() && !document_changed {
         return;
+    }
+    let requested = if search.is_changed() {
+        0
+    } else {
+        browser.page
     };
-
-    let filter = text.value().to_string();
-    let count = rebuild_stage_list(&mut commands, list, &catalog, &filter);
-    if let Ok(mut text) = counts.single_mut() {
-        if filter.trim().is_empty() {
-            let unsupported = catalog.stages.iter().filter(|entry| !entry.supported).count();
-            text.0 =
-                format!("共 {} 个场景，{} 个旧格式暂不支持", catalog.stages.len(), unsupported);
-        } else {
-            text.0 = format!("匹配 {count} 个场景");
+    let (rows, total, page, pages) =
+        stage_page(&catalog.stages, &search.value().to_string(), browser.supported_only, requested);
+    let state = browser.bypass_change_detection();
+    state.page = page;
+    state.pages = pages;
+    for (entity, action, was_disabled) in &controls {
+        let disabled = match action.0 {
+            StageBrowserCommand::Previous => page == 0,
+            StageBrowserCommand::Next => page + 1 == pages,
+            StageBrowserCommand::ToggleSupported => catalog.stages.is_empty(),
+        };
+        match (disabled, was_disabled) {
+            (true, false) => {
+                commands.entity(entity).try_insert(InteractionDisabled);
+            }
+            (false, true) => {
+                commands.entity(entity).try_remove::<InteractionDisabled>();
+            }
+            _ => {}
         }
     }
-    if let Ok(browser) = browsers.single() {
-        commands.entity(browser).insert(StageBrowserFilled);
+    **scroll = ScrollPosition::default();
+    let scope = if browser.supported_only {
+        "仅兼容"
+    } else {
+        "全部"
+    };
+    count.0 = format!(
+        "{scope}  ·  {total} / {} 个场景  ·  第 {} / {pages} 页",
+        catalog.stages.len(),
+        page + 1
+    );
+    commands.entity(*list).despawn_related::<Children>();
+    if rows.is_empty() {
+        let message = if catalog.stages.is_empty() {
+            "目录中没有场景"
+        } else {
+            "没有匹配场景，请调整搜索或筛选条件"
+        };
+        commands.spawn_scene(ui_text(message, 14.0, MUTED)).insert(ChildOf(*list));
+        return;
+    }
+    for entry in rows {
+        let mut label = entry.path.display();
+        if let Some(header) = entry.header {
+            label.push_str(&format!(
+                "  ·  {}×{}  ·  v{} / 地图 {}",
+                header.width, header.height, header.version, header.map_index
+            ));
+        }
+        label.push_str(&format!("  ·  {} KiB", entry.size.div_ceil(1024)));
+        let current =
+            document.as_deref().is_some_and(|document| document.btl_path() == &entry.path);
+        if current {
+            label.push_str("  ·  当前场景");
+        } else if !entry.supported {
+            label.push_str("  ·  格式暂不支持");
+        }
+        if entry.supported && !current {
+            commands.spawn_scene(bsn! {
+                @FeathersButton { @caption: bsn! { @caption(label) } }
+                Node { min_height: px(32), min_width: px(0), overflow: Overflow::clip(), justify_content: JustifyContent::Start }
+                on(choose_stage)
+            }).insert((StageChoice { path: entry.path.clone() }, ChildOf(*list)));
+        } else {
+            commands
+                .spawn_scene(ui_text(
+                    label,
+                    14.0,
+                    if current {
+                        ACCENT
+                    } else {
+                        MUTED
+                    },
+                ))
+                .insert(ChildOf(*list));
+        }
     }
 }
 
@@ -469,31 +520,15 @@ fn close_stage_browser(
 
 /// 选择场景。
 fn choose_stage(
-    click: On<PointerClick>,
+    activate: On<Activate>,
     choices: Query<&StageChoice>,
-    parents: Query<&ChildOf>,
     browsers: Query<Entity, With<StageBrowser>>,
-    mut notice: ResMut<WorkspaceNotice>,
     mut requests: MessageWriter<WorkspaceRequest>,
     mut commands: Commands,
 ) {
-    let mut current = click.original_event_target();
-    let choice = loop {
-        if let Ok(choice) = choices.get(current) {
-            break choice;
-        }
-        let Ok(parent) = parents.get(current) else {
-            return;
-        };
-        current = parent.parent();
-    };
-
-    if !choice.supported {
-        notice
-            .set("暂不支持该场景格式", "该 .btl 使用编辑器尚未识别的旧版布局，当前场景保持不变。");
+    let Ok(choice) = choices.get(activate.event_target()) else {
         return;
-    }
-
+    };
     requests.write(WorkspaceRequest::OpenStage(choice.path.clone()));
     for browser in &browsers {
         commands.entity(browser).try_despawn();
@@ -1253,3 +1288,49 @@ pub(crate) fn request_quality(
 /// 画质菜单项。
 #[derive(Component, Clone, Copy)]
 pub(crate) struct QualityChoice(pub(crate) AtlasQuality);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::catalog::StageEntry;
+
+    /// 加载时遮住旧文档，失败后仍能回到尚未替换的文档。
+    #[test]
+    fn welcome_preserves_the_previous_document_on_stage_failure() {
+        use StagePhase as S;
+        use WorkspacePhase as W;
+        assert_eq!(WelcomeView::resolve(W::Empty, S::None, false), WelcomeView::Empty);
+        assert_eq!(WelcomeView::resolve(W::Preparing, S::Ready, true), WelcomeView::Scanning);
+        assert_eq!(WelcomeView::resolve(W::Failed, S::None, false), WelcomeView::WorkspaceFailed);
+        assert_eq!(WelcomeView::resolve(W::Ready, S::None, false), WelcomeView::ChooseStage);
+        assert_eq!(WelcomeView::resolve(W::Ready, S::Preparing, true), WelcomeView::Loading);
+        assert_eq!(WelcomeView::resolve(W::Ready, S::Failed, false), WelcomeView::StageFailed);
+        assert_eq!(WelcomeView::resolve(W::Ready, S::Failed, true), WelcomeView::Desk);
+        assert_eq!(WelcomeView::resolve(W::Ready, S::Ready, true), WelcomeView::Desk);
+    }
+
+    /// 目录搜索覆盖旧上限以外的条目，并校正搜索结果的末页。
+    #[test]
+    fn stage_catalog_paginates_and_searches_beyond_the_old_limit() {
+        let stages: Vec<_> = (0..2_021)
+            .map(|index| StageEntry {
+                path: RelPath::parse(&format!("stage/征服/Été{index}.btl")).unwrap(),
+                name: format!("Été{index}"),
+                category: "征服".to_owned(),
+                size: 0,
+                header: None,
+                supported: index % 2 == 1,
+            })
+            .collect();
+        let (rows, total, page, pages) = stage_page(&stages, "  征服 ", false, usize::MAX);
+        assert_eq!((rows.len(), total, page, pages), (1, 2_021, 101, 102));
+        assert_eq!(rows[0].name, "Été2020");
+        let (rows, total, page, pages) = stage_page(&stages, "STAGE\\征服\\ÉTÉ2019", true, 0);
+        assert_eq!((rows.len(), total, page, pages), (1, 1, 0, 1));
+        assert_eq!(rows[0].name, "Été2019");
+        for (list, filter) in [(&stages[..], "ÉTÉ2020"), (&stages[..0], "")] {
+            let (rows, total, page, pages) = stage_page(list, filter, true, usize::MAX);
+            assert_eq!((rows.len(), total, page, pages), (0, 0, 0, 1));
+        }
+    }
+}

@@ -28,7 +28,10 @@ use crate::{
     },
 };
 
-use super::{BORDER_RADIUS, BORDER_WIDTH, CONTROL_GAP, SPACE_LG, SPACE_MD, SPACE_SM};
+use super::{
+    ACCENT, BORDER_RADIUS, BORDER_WIDTH, CONTROL_GAP, INK, LINE, MUTED, SPACE_LG, SPACE_MD,
+    SPACE_SM, SURFACE, VIEWPORT_CLEAR_COLOR, WelcomeViewportDesk, ui_text,
+};
 
 /// 欢迎/加载遮罩根节点。
 #[derive(Component, Clone, Default)]
@@ -112,69 +115,50 @@ pub(crate) struct NoticeDialog;
 #[derive(Component, Clone, Copy, Default)]
 pub(crate) struct ModalDialog;
 
-/// 构建视口内的 Workspace 欢迎/加载遮罩。
+/// 工作区首页与加载页共用的全幅表面。
 pub(super) fn welcome_overlay() -> impl Scene {
     bsn! {
         Node {
             position_type: PositionType::Absolute,
-            left: px(0),
-            right: px(0),
-            top: px(0),
-            bottom: px(0),
-            display: Display::Flex,
+            left: px(0), right: px(0), top: px(0), bottom: px(0),
+            flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            padding: px(SPACE_LG),
+            overflow: Overflow { x: OverflowAxis::Clip, y: OverflowAxis::Scroll },
+            padding: px(28),
         }
+        ScrollArea
+        BackgroundColor(VIEWPORT_CLEAR_COLOR)
         WelcomeOverlay
-        Visibility::Hidden
         Children [
             Node {
-                width: px(480),
-                max_width: percent(100),
-                display: Display::Flex,
+                width: percent(100),
+                max_width: px(760),
+                flex_shrink: 0.0,
                 flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Stretch,
-                row_gap: px(SPACE_MD),
-                padding: UiRect::all(px(SPACE_LG)),
-                border: UiRect::all(px(BORDER_WIDTH)),
-                border_radius: BorderRadius::all(px(BORDER_RADIUS)),
+                margin: UiRect::vertical(Val::Auto),
+                row_gap: px(20),
             }
-            ThemeBackgroundColor(tokens::PANE_HEADER_BG)
-            ThemeBorderColor(tokens::PANE_HEADER_BORDER)
             Children [
-                @caption("EModule Workspace")
+                @ui_text("EMODULE  /  世界征服者 4", 14.0, ACCENT)
+                --
+                @ui_text("打开 MOD 工作区", 34.0, INK)
                 WelcomeTitle
                 --
-                @label_dim("")
+                @ui_text("将解包后的 APK 根目录或 assets 目录拖到此处。", 16.0, MUTED)
                 WelcomeHint
                 --
                 Node {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
+                    width: percent(100),
+                    border: UiRect::top(px(1)),
+                    border_radius: BorderRadius::all(px(BORDER_RADIUS)),
+                    padding: px(16),
                     column_gap: px(CONTROL_GAP),
+                    row_gap: px(SPACE_LG),
                     flex_wrap: FlexWrap::Wrap,
                 }
+                BackgroundColor(SURFACE)
+                BorderColor::all(LINE)
                 WelcomeActions
-                Children [
-                    @FeathersButton {
-                        @variant: ButtonVariant::Primary,
-                        @caption: bsn! { @caption("打开 MOD 工作区…") },
-                    }
-                    on(request_open_workspace)
-                    --
-                    @FeathersButton {
-                        @variant: ButtonVariant::Normal,
-                        @caption: bsn! { @caption("打开场景…") },
-                    }
-                    on(request_open_stage_browser)
-                    --
-                    @FeathersButton {
-                        @variant: ButtonVariant::Normal,
-                        @caption: bsn! { @caption("最近工作区…") },
-                    }
-                    on(request_open_recent)
-                ]
             ]
         ]
     }
@@ -227,42 +211,148 @@ pub(crate) fn request_open_recent(
     spawn_recent_dialog(&mut commands);
 }
 
-/// 同步欢迎遮罩显示内容。
+/// 首页的显示状态；场景切换失败时可返回尚未替换的文档。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WelcomeView {
+    Empty,
+    Scanning,
+    Loading,
+    WorkspaceFailed,
+    StageFailed,
+    ChooseStage,
+    Desk,
+}
+
+impl WelcomeView {
+    /// 将加载状态和旧文档的可用性映射为页面。
+    fn resolve(workspace: WorkspacePhase, stage: StagePhase, has_document: bool) -> Self {
+        match (workspace, stage, has_document) {
+            (WorkspacePhase::Preparing, _, _) => Self::Scanning,
+            (WorkspacePhase::Empty, _, _) => Self::Empty,
+            (WorkspacePhase::Failed, _, _) => Self::WorkspaceFailed,
+            (_, StagePhase::Preparing, _) => Self::Loading,
+            (_, _, true) => Self::Desk,
+            (_, StagePhase::Failed, false) => Self::StageFailed,
+            _ => Self::ChooseStage,
+        }
+    }
+}
+
+/// 同步首页与编辑台；只在页面、目录或最近记录可用性变化时重建入口。
 pub(crate) fn sync_welcome_overlay(
     phase: Res<WorkspacePhase>,
     stage_phase: Res<StagePhase>,
     document: Option<Res<StageDocument>>,
-    mut overlay: Query<&mut Visibility, With<WelcomeOverlay>>,
-    mut title: Query<&mut Text, (With<WelcomeTitle>, Without<WelcomeOverlay>)>,
-    mut hint: Query<&mut Text, (With<WelcomeHint>, Without<WelcomeTitle>)>,
+    workspace: Option<Res<Workspace>>,
+    catalog: Option<Res<WorkspaceCatalog>>,
+    settings: Res<EditorSettings>,
+    mut overlay: Single<
+        (&mut Node, &mut Visibility),
+        (With<WelcomeOverlay>, Without<WelcomeViewportDesk>),
+    >,
+    mut desk: Single<&mut Visibility, With<WelcomeViewportDesk>>,
+    mut title: Single<&mut Text, (With<WelcomeTitle>, Without<WelcomeHint>)>,
+    mut hint: Single<&mut Text, With<WelcomeHint>>,
+    actions: Single<Entity, With<WelcomeActions>>,
+    mut previous: Local<Option<(WelcomeView, bool)>>,
+    mut commands: Commands,
 ) {
-    let (show, title_text, hint_text) = match (*phase, *stage_phase, document.is_some()) {
-        (WorkspacePhase::Preparing, _, _) => (true, "正在打开工作区…", "正在扫描 MOD 资源"),
-        (WorkspacePhase::Empty, _, _) => {
-            (true, "打开 MOD 工作区", "选择解包 APK 根目录或 assets 目录；游戏资源将完全来自 MOD。")
-        }
-        (WorkspacePhase::Failed, _, _) => {
-            (true, "工作区不可用", "请查看提示对话框，或选择其他工作区。")
-        }
-        (_, StagePhase::Preparing, _) => (true, "正在加载场景…", "正在解析场景与地形数据"),
-        (_, StagePhase::Failed, true) => (false, "", ""),
-        (_, StagePhase::Failed, false) => (true, "场景加载失败", "请选择其他场景或重新加载工作区"),
-        (_, _, true) => (false, "", ""),
-        (_, _, false) => (true, "选择场景", "打开场景浏览器以选择要编辑的 .btl 场景。"),
-    };
+    let view = WelcomeView::resolve(*phase, *stage_phase, document.is_some());
+    let has_recent = !settings.workspaces.is_empty();
+    if *previous == Some((view, has_recent))
+        && !workspace.as_ref().is_some_and(|value| value.is_changed())
+        && !catalog.as_ref().is_some_and(|value| value.is_changed())
+    {
+        return;
+    }
+    *previous = Some((view, has_recent));
 
-    if let Ok(mut visibility) = overlay.single_mut() {
-        *visibility = if show {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
+    let editing = view == WelcomeView::Desk;
+    overlay.0.display = if editing {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    *overlay.1 = if editing {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    **desk = if editing {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    if editing {
+        return;
     }
-    if let Ok(mut text) = title.single_mut() {
-        text.0 = title_text.to_owned();
+
+    let (heading, description) = match view {
+        WelcomeView::Empty => {
+            ("打开 MOD 工作区", "可选择或拖入解包后的 APK 根目录、assets 目录。".to_owned())
+        }
+        WelcomeView::Scanning => ("正在打开工作区", "正在扫描 MOD 资源。".to_owned()),
+        WelcomeView::Loading => ("正在加载场景", "正在读取场景和地形。".to_owned()),
+        WelcomeView::WorkspaceFailed => {
+            ("工作区不可用", "请选择其他目录，或查看资源报告。".to_owned())
+        }
+        WelcomeView::ChooseStage | WelcomeView::StageFailed => {
+            let heading = if view == WelcomeView::StageFailed {
+                "场景未能打开"
+            } else {
+                "选择要打开的场景"
+            };
+            let name = workspace.as_deref().map_or("工作区", |value| value.name.as_str());
+            let count = catalog
+                .as_deref()
+                .map_or(0, |value| value.stages.iter().filter(|entry| entry.supported).count());
+            (heading, format!("{name} · {count} 个可打开的场景"))
+        }
+        WelcomeView::Desk => return,
+    };
+    title.0 = heading.to_owned();
+    hint.0 = description;
+
+    let actions = *actions;
+    commands.entity(actions).despawn_related::<Children>();
+    if matches!(view, WelcomeView::Scanning | WelcomeView::Loading) {
+        commands.spawn_scene(bsn! { @ui_text("处理中…", 14.0, ACCENT) }).insert(ChildOf(actions));
+        return;
     }
-    if let Ok(mut text) = hint.single_mut() {
-        text.0 = hint_text.to_owned();
+    let can_browse = matches!(view, WelcomeView::ChooseStage | WelcomeView::StageFailed);
+    if can_browse && catalog.is_some() {
+        commands
+            .spawn_scene(bsn! {
+                @FeathersButton {
+                    @variant: ButtonVariant::Primary,
+                    @caption: bsn! { @caption("场景目录") },
+                }
+                on(request_open_stage_browser)
+            })
+            .insert(ChildOf(actions));
+    }
+    commands.spawn_scene(bsn! {
+        @FeathersButton {
+            @variant: { if can_browse { ButtonVariant::Normal } else { ButtonVariant::Primary } },
+            @caption: bsn! { @caption("选择文件夹…") },
+        }
+        on(request_open_workspace)
+    }).insert(ChildOf(actions));
+    if has_recent {
+        commands
+            .spawn_scene(bsn! {
+                @FeathersButton { @caption: bsn! { @caption("最近工作区") } }
+                on(request_open_recent)
+            })
+            .insert(ChildOf(actions));
+    }
+    if can_browse || view == WelcomeView::WorkspaceFailed {
+        commands
+            .spawn_scene(bsn! {
+                @FeathersButton { @caption: bsn! { @caption("资源报告") } }
+                on(request_report)
+            })
+            .insert(ChildOf(actions));
     }
 }
 

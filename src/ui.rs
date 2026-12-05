@@ -59,7 +59,11 @@ pub(crate) fn root_scene() -> impl SceneList {
     }
 }
 
-/// 构建编辑器布局：菜单栏、主区域与状态栏。
+/// 地图编辑台；隐藏时保留视口几何，以供场景载入时计算取景。
+#[derive(Component, Clone, Default)]
+pub(crate) struct WelcomeViewportDesk;
+
+/// 构建编辑器布局：菜单栏、工作区首页、地图编辑台和状态栏。
 fn editor_root() -> impl Scene {
     bsn! {
         Node {
@@ -83,9 +87,20 @@ fn editor_root() -> impl Scene {
                 align_items: AlignItems::Stretch,
             }
             Children [
-                @viewport::viewport()
+                Node {
+                    width: percent(100),
+                    min_width: px(0),
+                    min_height: px(0),
+                }
+                Visibility::Hidden
+                WelcomeViewportDesk
+                Children [
+                    @viewport::viewport()
+                    --
+                    @inspector::inspector()
+                ]
                 --
-                @inspector::inspector()
+                @workspace::welcome_overlay()
             ]
             --
             @status::status_bar()

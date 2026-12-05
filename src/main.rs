@@ -1,6 +1,6 @@
-//! 基于 Bevy UI 与 Bevy Feathers 的极简地图编辑器外壳。
+//! 基于 Bevy UI 与 Feathers 的 WC4 地图编辑器。
 //!
-//! 编辑器由菜单栏、带浮动工具栏的地图视口、检查器和状态栏组成。
+//! 编辑器由工作区首页、地图编辑台、检查器和状态栏组成。
 //! 所有游戏资源来自用户选择的 MOD Workspace；编辑器自身资源位于 `assets/editor`。
 
 mod camera;

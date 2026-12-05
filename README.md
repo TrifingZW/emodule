@@ -75,6 +75,17 @@ cargo run --features dev -- "D:/WorkSpace/apk" stage/conquest5.btl
 
 也可以把解包 APK 目录或 `assets` 目录拖入窗口。
 
+## 发布
+
+推送 `v*` 标签会触发 `.github/workflows/release.yml`：先检查格式、运行 Clippy 与测试，再为 Windows、Linux 和 macOS（Intel 与 Apple Silicon）构建发布包，并附上 SHA-256 校验文件上传到 GitHub Release。
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+发布包包含可执行文件、`assets/editor` 与 README，解压后可直接运行。在 Actions 页面手动触发时会跳过 Release 创建，只保留工作流产物。
+
 ## 读取与保存
 
 - 所有游戏文件通过同一个 Workspace 文件访问入口读取。

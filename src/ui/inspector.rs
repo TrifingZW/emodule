@@ -147,7 +147,7 @@ pub(super) fn inspector() -> impl Scene {
                     border_radius: BorderRadius::ZERO,
                 }
                 Children [
-                    @caption("地块检查器")
+                    @caption("Inspector")
                 ]
                 --
                 @pane_body()

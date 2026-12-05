@@ -56,7 +56,6 @@ pub(super) fn viewport() -> impl Scene {
             Node {
                 position_type: PositionType::Absolute,
                 left: px(VIEWPORT_INSET),
-                right: px(VIEWPORT_INSET),
                 bottom: px(SPACE_LG),
                 padding: UiRect::axes(px(SPACE_MD), px(3)),
                 border_radius: BorderRadius::all(px(SPACE_SM)),
@@ -64,7 +63,7 @@ pub(super) fn viewport() -> impl Scene {
             ThemeBackgroundColor(tokens::PANE_HEADER_BG)
             ThemeBorderColor(tokens::PANE_HEADER_BORDER)
             Children [
-                @label_dim("左键选地块 · 中键或右键拖动 · 滚轮缩放")
+                @label_dim("MMB drag to pan / wheel to zoom")
             ]
         ]
     }
@@ -76,11 +75,7 @@ fn viewport_toolbar() -> impl Scene {
         Node {
             position_type: PositionType::Absolute,
             left: px(VIEWPORT_INSET),
-            right: px(VIEWPORT_INSET),
             top: px(VIEWPORT_INSET),
-            justify_self: JustifySelf::Start,
-            flex_wrap: FlexWrap::Wrap,
-            row_gap: px(CONTROL_GAP),
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,

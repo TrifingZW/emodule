@@ -147,7 +147,7 @@ pub(super) fn inspector() -> impl Scene {
                     border_radius: BorderRadius::ZERO,
                 }
                 Children [
-                    @caption("Inspector")
+                    @caption("地块检查器")
                 ]
                 --
                 @pane_body()
@@ -355,8 +355,8 @@ pub(crate) fn update_tile_details(
             let (group, body) = spawn_field_group(
                 &mut commands,
                 tile_group,
-                "Tile",
-                tile_state.is_collapsed("Tile"),
+                "地块属性",
+                tile_state.is_collapsed("地块属性"),
             );
             commands.entity(tile_group).add_child(group);
             commands.entity(body).insert(TileDetails);
@@ -576,7 +576,7 @@ fn rebuild_details(
     commands.entity(body).despawn_related::<Children>();
 
     let Some(summary) = summary else {
-        let note = commands.spawn_scene(placeholder_label("No tile selected")).id();
+        let note = commands.spawn_scene(placeholder_label("在地图上点选地块")).id();
         commands.entity(body).add_child(note);
         return;
     };
@@ -642,7 +642,7 @@ fn rebuild_groups(
     };
 
     if attachments.is_empty() {
-        let note = commands.spawn_scene(placeholder_label("No attached objects")).id();
+        let note = commands.spawn_scene(placeholder_label("此地块没有依附对象")).id();
         commands.entity(container).add_child(note);
         return;
     }
@@ -697,7 +697,7 @@ fn spawn_attachment_group(
     }
 
     if rows.is_empty() {
-        rows.push(commands.spawn_scene(placeholder_label("No editable fields")).id());
+        rows.push(commands.spawn_scene(placeholder_label("无可编辑字段")).id());
     }
 
     commands.entity(body).add_children(&rows);

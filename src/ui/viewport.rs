@@ -14,10 +14,10 @@ use bevy::{
 };
 
 use crate::{
-    camera::{MapViewport, pan_camera, zoom_camera},
+    camera::{MapViewport, pan_camera, reset_camera, zoom_camera},
     state::{
-        HideCityNamesToggle, Tool, ToolButton, on_country_change, on_grid_change,
-        on_hide_city_names_change, on_line_width_change, on_province_change, on_tool_activate,
+        HideCityNamesToggle, on_country_change, on_grid_change, on_hide_city_names_change,
+        on_line_width_change, on_province_change,
     },
     ui::BORDER_RADIUS,
     wc4::selection::select_tile_on_click,
@@ -92,13 +92,11 @@ fn viewport_toolbar() -> impl Scene {
         ThemeBackgroundColor(tokens::PANE_HEADER_BG)
         ThemeBorderColor(tokens::PANE_HEADER_BORDER)
         Children [
-            @tool_button("选择", Tool::Select, ButtonVariant::Primary)
-            --
-            @tool_button("移动", Tool::Move, ButtonVariant::Normal)
-            --
-            @tool_button("旋转", Tool::Rotate, ButtonVariant::Normal)
-            --
-            @tool_button("缩放", Tool::Scale, ButtonVariant::Normal)
+            @FeathersToolButton {
+                @variant: ButtonVariant::Normal,
+                @caption: bsn! { @caption("全图取景") },
+            }
+            on(reset_camera)
             --
             @pane_header_divider()
             --
@@ -154,17 +152,5 @@ pub(crate) fn sync_hide_city_names_toggle(
             }
             _ => {}
         }
-    }
-}
-
-/// 构建激活 `tool` 的工具栏按钮。
-fn tool_button(text: &'static str, tool: Tool, variant: ButtonVariant) -> impl Scene {
-    bsn! {
-        @FeathersToolButton {
-            @variant: {variant},
-            @caption: bsn! { @caption(text) },
-        }
-        ToolButton(tool)
-        on(on_tool_activate)
     }
 }

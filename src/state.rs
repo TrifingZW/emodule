@@ -1,43 +1,12 @@
 //! 编辑器状态，以及保持控件与状态同步的观察者。
 
-use bevy::{
-    feathers::controls::ButtonVariant,
-    prelude::*,
-    ui_widgets::{Activate, ValueChange},
-};
+use bevy::{prelude::*, ui_widgets::ValueChange};
 
 use crate::{wc4::StageDocument, workspace::EditorSettings};
-
-/// 视口工具栏中选中的编辑工具。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) enum Tool {
-    /// 选择地图实体。
-    #[default]
-    Select,
-    /// 移动选中对象。
-    Move,
-    /// 旋转选中对象。
-    Rotate,
-    /// 缩放选中对象。
-    Scale,
-}
-
-impl Tool {
-    /// 返回工具面向用户的名称。
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Select => "Select",
-            Self::Move => "Move",
-            Self::Rotate => "Rotate",
-            Self::Scale => "Scale",
-        }
-    }
-}
 
 /// 编辑器与视图设置。
 #[derive(Resource, Clone, Copy)]
 pub(crate) struct EditorState {
-    tool: Tool,
     show_grid: bool,
     fixed_line_width: bool,
     show_provinces: bool,
@@ -48,7 +17,6 @@ impl Default for EditorState {
     /// 创建初始编辑器状态。
     fn default() -> Self {
         Self {
-            tool: Tool::default(),
             show_grid: false,
             fixed_line_width: false,
             show_provinces: false,
@@ -79,17 +47,6 @@ impl EditorState {
     /// 返回国界是否启用。
     pub(crate) const fn country_boundaries_enabled(&self) -> bool {
         self.show_countries
-    }
-
-    /// 将当前状态格式化为状态栏文本。
-    pub(crate) fn status_line(&self) -> String {
-        let grid = if self.show_grid {
-            "On"
-        } else {
-            "Off"
-        };
-
-        format!("Tool: {} | Grid: {grid}", self.tool.label())
     }
 }
 
@@ -136,36 +93,9 @@ pub(crate) fn sync_details_revision(
     }
 }
 
-/// 标记激活某个工具的视口工具栏按钮。
-#[derive(Component, Clone, Copy, Default)]
-pub(crate) struct ToolButton(pub(crate) Tool);
-
 /// 标记远景隐藏城市名称复选框。
 #[derive(Component, Clone, Copy, Default)]
 pub(crate) struct HideCityNamesToggle;
-
-/// 标记状态栏文本。
-#[derive(Component, Clone, Default)]
-pub(crate) struct StatusText;
-
-/// 激活被按下工具栏按钮所关联的工具。
-pub(crate) fn on_tool_activate(
-    activate: On<Activate>,
-    buttons: Query<(Entity, &ToolButton)>,
-    mut state: ResMut<EditorState>,
-    mut commands: Commands,
-) {
-    let Ok((_, button)) = buttons.get(activate.event_target()) else {
-        return;
-    };
-
-    let tool = button.0;
-    state.tool = tool;
-
-    for (entity, button) in &buttons {
-        commands.entity(entity).insert(ButtonVariant::selected(button.0 == tool));
-    }
-}
 
 /// 更新网格可见性。
 pub(crate) fn on_grid_change(change: On<ValueChange<bool>>, mut state: ResMut<EditorState>) {
@@ -193,30 +123,4 @@ pub(crate) fn on_hide_city_names_change(
     mut settings: ResMut<EditorSettings>,
 ) {
     settings.hide_city_names_when_zoomed_out = change.value;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_labels_match_their_variants() {
-        assert_eq!(Tool::Select.label(), "Select");
-        assert_eq!(Tool::Move.label(), "Move");
-        assert_eq!(Tool::Rotate.label(), "Rotate");
-        assert_eq!(Tool::Scale.label(), "Scale");
-    }
-
-    #[test]
-    fn status_line_reports_the_current_state() {
-        let state = EditorState {
-            tool: Tool::Rotate,
-            show_grid: true,
-            fixed_line_width: false,
-            show_provinces: false,
-            show_countries: false,
-        };
-
-        assert_eq!(state.status_line(), "Tool: Rotate | Grid: On");
-    }
 }

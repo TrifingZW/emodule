@@ -511,19 +511,23 @@ fn spawn_recent_dialog(commands: &mut Commands) {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
                     row_gap: px(SPACE_SM),
+                    max_height: vh(60),
+                    overflow: Overflow { x: OverflowAxis::Clip, y: OverflowAxis::Scroll },
                 }
+                ScrollArea
                 Children [
                     Node {
                         display: Display::Flex,
                         flex_direction: FlexDirection::Column,
                         width: percent(100),
+                        flex_shrink: 0.0,
+                        row_gap: px(SPACE_SM),
                     }
                     RecentListMarker
                 ]
             }
         }
         on(close_dialog)
-        on(choose_recent)
         RecentWorkspaceDialog
         ModalDialog
     });
@@ -540,47 +544,23 @@ pub(crate) fn populate_recent_dialog(
         return;
     };
 
-    let rows = settings
-        .workspaces
-        .iter()
-        .cloned()
-        .map(|record| {
-            let missing = !record.path.is_dir();
-            let label = if missing {
-                format!("{}  [缺失]  {}", record.name, record.path.display())
-            } else {
-                format!("{}  {}", record.name, record.path.display())
-            };
-            let text = commands
-                .spawn((
-                    Text::new(label),
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(14.0),
-                        ..default()
-                    },
-                    Pickable::IGNORE,
-                ))
-                .id();
-            let row = commands
-                .spawn((
-                    Node {
-                        min_height: px(30),
-                        display: Display::Flex,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::horizontal(px(SPACE_SM)),
-                        ..default()
-                    },
-                    Pickable::default(),
-                    ThemeBackgroundColor(tokens::PANE_BODY_BG),
-                    RecentChoice(record.path),
-                ))
-                .id();
-            commands.entity(row).add_child(text);
-            row
-        })
-        .collect::<Vec<_>>();
-
-    commands.entity(list).add_children(&rows);
+    if settings.workspaces.is_empty() {
+        commands.spawn_scene(ui_text("暂无最近工作区", 14.0, MUTED)).insert(ChildOf(list));
+    }
+    for record in &settings.workspaces {
+        let path = record.path.display();
+        if !record.path.is_dir() {
+            let label = format!("{} · 目录不可用\n{path}", record.name);
+            commands.spawn_scene(ui_text(label, 14.0, MUTED)).insert(ChildOf(list));
+            continue;
+        }
+        let label = format!("{}\n{path}", record.name);
+        commands.spawn_scene(bsn! {
+            @FeathersButton { @caption: bsn! { @caption(label) } }
+            Node { min_width: px(0), min_height: px(34), justify_content: JustifyContent::Start }
+            on(choose_recent)
+        }).insert((RecentChoice(record.path.clone()), ChildOf(list)));
+    }
     commands.entity(dialog).insert(RecentFilled);
 }
 
@@ -590,24 +570,15 @@ pub(crate) struct RecentListMarker;
 
 /// 选择最近工作区。
 fn choose_recent(
-    click: On<PointerClick>,
+    activate: On<Activate>,
     choices: Query<&RecentChoice>,
-    parents: Query<&ChildOf>,
     dialogs: Query<Entity, With<RecentWorkspaceDialog>>,
     mut requests: MessageWriter<WorkspaceRequest>,
     mut commands: Commands,
 ) {
-    let mut current = click.original_event_target();
-    let choice = loop {
-        if let Ok(choice) = choices.get(current) {
-            break choice;
-        }
-        let Ok(parent) = parents.get(current) else {
-            return;
-        };
-        current = parent.parent();
+    let Ok(choice) = choices.get(activate.event_target()) else {
+        return;
     };
-
     requests.write(WorkspaceRequest::Open(choice.0.clone()));
     for dialog in &dialogs {
         commands.entity(dialog).try_despawn();

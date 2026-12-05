@@ -7,7 +7,7 @@ mod status;
 mod viewport;
 pub(crate) mod workspace;
 
-use bevy::{feathers::palette, input_focus::tab_navigation::TabGroup, prelude::*};
+use bevy::{input_focus::tab_navigation::TabGroup, prelude::*};
 
 use crate::camera::MapCamera;
 
@@ -24,7 +24,24 @@ pub(crate) use workspace::{
 pub(crate) const INSPECTOR_WIDTH: f32 = 350.0;
 
 /// 视口清屏颜色。
-pub(crate) const VIEWPORT_CLEAR_COLOR: Color = palette::BLACK;
+pub(crate) const VIEWPORT_CLEAR_COLOR: Color = Color::srgb(0.035, 0.067, 0.079);
+
+/// 深色工作台表面、分隔线与强调色。
+const SURFACE: Color = Color::srgb(0.071, 0.102, 0.114);
+const LINE: Color = Color::srgb(0.187, 0.263, 0.271);
+const INK: Color = Color::srgb(0.929, 0.957, 0.945);
+const MUTED: Color = Color::srgb(0.660, 0.763, 0.756);
+const ACCENT: Color = Color::srgb(0.412, 0.869, 0.735);
+
+/// 构建使用编辑器字体的文本；控件文字仍使用 Feathers 的交互主题。
+fn ui_text(value: impl Into<String>, size: f32, color: Color) -> impl Scene {
+    bsn! {
+        Text({value.into()})
+        TextFont { font_size: bevy::text::FontSize::Px(size) }
+        TextColor(color)
+        bevy::picking::Pickable::IGNORE
+    }
+}
 
 /// 状态栏高度（逻辑像素）。
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 24.0;

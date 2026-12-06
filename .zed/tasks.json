@@ -1,6 +1,6 @@
 [
   {
-    "label": "运行",
+    "label": "Run",
     "command": "cargo run --features dev",
     "env": {},
     "use_new_terminal": false,

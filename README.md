@@ -26,6 +26,15 @@ EModule 是一个面向《世界征服者4》的 MOD 地图编辑器，使用 Ru
 >
 > 如你使用本工具，即表示你已理解并同意上述声明。
 
+## 开始
+
+1. 前往[发布页](https://github.com/TrifingZW/emodule/releases)下载与你的系统匹配的压缩包；发布页提供 Windows、Linux 与 macOS（Intel / Apple Silicon）构建。
+2. 解压到任意目录，保持 `assets/editor` 与可执行文件同级。
+3. 在解压目录中运行 `emodule`（Windows 为 `emodule.exe`）。
+4. 首次启动后，在欢迎页选择解包后的 APK 根目录或 `assets` 目录，也可以直接将目录拖入窗口。
+
+发布包为免安装版本，升级时替换可执行文件与 `assets/editor` 即可。
+
 ## 哲学
 
 EModule 以“原始数据优先”为设计原则，用可验证的读写边界换取对 MOD 的最小侵入。

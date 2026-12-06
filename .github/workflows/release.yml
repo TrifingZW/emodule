@@ -21,7 +21,7 @@ jobs:
   verify:
     name: Verify
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -116,20 +116,21 @@ jobs:
           fi
 
           package="${BINARY_NAME}-${VERSION}-${{ matrix.target }}"
-          stage="dist/${package}"
-          mkdir -p "${stage}/assets"
+          stage="target/packaging/${package}"
+          mkdir -p "${stage}/assets" dist
           cp "target/${{ matrix.target }}/release/${BINARY_NAME}${exe}" "${stage}/"
           cp -R assets/editor "${stage}/assets/editor"
           cp README.md "${stage}/"
 
-          cd dist
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
             archive="${package}.zip"
-            7z a -tzip "${archive}" "${package}" > /dev/null
+            (cd target/packaging && 7z a -tzip "../../dist/${archive}" "${package}" > /dev/null)
           else
             archive="${package}.tar.gz"
-            tar -czf "${archive}" "${package}"
+            tar -czf "dist/${archive}" -C target/packaging "${package}"
           fi
+
+          cd dist
 
           if command -v sha256sum > /dev/null 2>&1; then
             sha256sum "${archive}" > "${archive}.sha256"
@@ -141,7 +142,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.BINARY_NAME }}-${{ matrix.target }}
-          path: dist/*
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.sha256
           if-no-files-found: error
 
   release:
@@ -149,7 +153,7 @@ jobs:
     needs: build
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -160,6 +164,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: ${{ env.BINARY_NAME }}-*
           merge-multiple: true
 
       - name: Create or update GitHub release
@@ -168,11 +173,20 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if gh release view "${tag}" > /dev/null 2>&1; then
-            gh release upload "${tag}" dist/* --clobber
+          notes=(--generate-notes)
+          if [[ "${tag}" == *-* ]]; then
+            notes+=(--prerelease)
+          fi
+
+          if draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.draft' 2>/dev/null)"; then
+            :
           else
-            gh release create "${tag}" dist/* \
-              --title "${tag}" \
-              --generate-notes \
-              --verify-tag
+            draft=true
+            gh release create "${tag}" --draft --title "${tag}" --verify-tag "${notes[@]}"
+          fi
+
+          gh release upload "${tag}" dist/* --clobber
+
+          if [[ "${draft}" == "true" ]]; then
+            gh release edit "${tag}" --draft=false
           fi

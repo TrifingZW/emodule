@@ -77,14 +77,14 @@ cargo run --features dev -- "D:/WorkSpace/apk" stage/conquest5.btl
 
 ## 发布
 
-推送 `v*` 标签会触发 `.github/workflows/release.yml`：先检查格式、运行 Clippy 与测试，再为 Windows、Linux 和 macOS（Intel 与 Apple Silicon）构建发布包，并附上 SHA-256 校验文件上传到 GitHub Release。
+推送 `v*` 标签会触发 `.github/workflows/release.yml`：先检查格式、运行 Clippy 与测试，再为 Windows、Linux 和 macOS（Intel 与 Apple Silicon）构建发布包，并附上 SHA-256 校验文件上传到 GitHub Release。发布采用「草稿 → 上传资产 → 公开」流程，首次发布任一步失败都不会留下公开的不完整版本；带 `-` 的预发布标签会自动标记为 prerelease。
 
 ```sh
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-发布包包含可执行文件、`assets/editor` 与 README，解压后可直接运行。在 Actions 页面手动触发时会跳过 Release 创建，只保留工作流产物。
+发布包包含可执行文件、`assets/editor` 与 README，解压后可直接运行。在分支上手动触发时只保留工作流产物；从标签手动触发会更新该标签对应的 Release。
 
 ## 读取与保存
 

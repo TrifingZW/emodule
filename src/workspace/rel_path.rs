@@ -1,6 +1,7 @@
 //! 工作区内相对路径。
 
 use std::{
+    ffi::OsStr,
     fmt,
     path::{Component, Path, PathBuf},
     str::FromStr,
@@ -31,7 +32,14 @@ impl RelPath {
 
         for component in path.components() {
             match component {
-                Component::Normal(part) => normalized.push(part),
+                Component::Normal(part) => {
+                    // 非 Windows 主机把 `C:` 解析为普通组件；同时 `PathBuf::push`
+                    // 会把形如 `a:` 的组件当作盘符路径。统一拒绝，保证各平台判定一致。
+                    if has_drive_prefix(part) {
+                        return Err(RelPathError(path.display().to_string()));
+                    }
+                    normalized.push(part);
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(RelPathError(path.display().to_string()));
@@ -89,6 +97,13 @@ impl RelPath {
     }
 }
 
+/// 判断路径组件是否以 Windows 盘符开头。
+fn has_drive_prefix(part: &OsStr) -> bool {
+    let bytes = part.as_encoded_bytes();
+
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 impl fmt::Display for RelPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.display())
@@ -143,9 +158,14 @@ mod tests {
 
     #[test]
     fn rejects_paths_outside_the_workspace() {
-        for raw in
-            ["", "..", "../world.bin", "/world.bin", "C:\\world.bin", "stage/../../world.bin"]
-        {
+        for raw in ["", "..", "../world.bin", "/world.bin", "stage/../../world.bin"] {
+            assert!(RelPath::parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_drive_like_components_on_every_platform() {
+        for raw in ["C:\\world.bin", "c:\\world.bin", "C:world.bin", "stage/a:b.btl"] {
             assert!(RelPath::parse(raw).is_err(), "{raw}");
         }
     }

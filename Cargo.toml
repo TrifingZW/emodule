@@ -1,4 +1,5 @@
 [package]
+name = "emodule"
 authors = ["TrifingZW@gmail.com"]
 edition = "2024"
 license = "MIT OR Apache-2.0"

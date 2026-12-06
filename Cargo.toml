@@ -37,14 +37,8 @@ opt-level = 1
 opt-level = 3
 
 [profile.release]
-opt-level = "z"
-lto = "fat"
 codegen-units = 1
+lto = "fat"
+opt-level = "z"
 panic = "abort"
 strip = "symbols"
-debug = false
-split-debuginfo = "off"
-debug-assertions = false
-overflow-checks = false
-incremental = false
-rpath = false

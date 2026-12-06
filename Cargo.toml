@@ -1,7 +1,9 @@
 [package]
-name = "emodule"
-version = "0.1.1"
+authors = ["TrifingZW@gmail.com"]
 edition = "2024"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+publish = false
 
 [dependencies]
 # 关闭默认特性，仅保留实际使用的集合：

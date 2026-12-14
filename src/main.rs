@@ -73,16 +73,22 @@ fn main() {
         .init_resource::<EditorState>()
         .init_resource::<SelectedTile>()
         .init_resource::<DetailsDirty>()
+        .init_resource::<ui::EditSession>()
         .add_systems(Startup, ui::root_scene.spawn())
-        .add_systems(Update, sync_details_revision.before(ui::update_tile_details))
+        .add_systems(Update, sync_details_revision.before(ui::collect_edits))
         .add_systems(
             Update,
             (
-                ui::update_status,
+                ui::workspace_shortcuts.before(ui::collect_edits),
+                ui::collect_edits
+                    .before(ui::update_tile_details)
+                    .before(ui::sync_history_menu)
+                    .before(ui::update_status),
                 ui::update_tile_details
                     .run_if(crate::state::details_dirty)
                     .run_if(ui::pointer_released),
-                ui::write_fields_from_text,
+                ui::sync_history_menu,
+                ui::update_status,
                 camera::smooth_zoom,
                 ui::sync_welcome_overlay,
                 ui::sync_dirty_dialog,
@@ -90,7 +96,6 @@ fn main() {
                 ui::sync_hide_city_names_toggle,
                 ui::sync_stage_browser,
                 ui::populate_recent_dialog,
-                ui::workspace_shortcuts,
                 ui::handle_window_close,
                 ui::close_dialogs_on_workspace_change,
                 ui::handle_file_drop,

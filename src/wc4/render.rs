@@ -19,17 +19,19 @@ use crate::{
     font::EditorFont,
     state::SelectedTile,
     wc4::{
+        attachments::{self, Attachment, AttachmentKind},
         bin::Bin,
         btl::Btl,
         btl_data::{Army, City, Country},
         document::StageDocument,
+        edit::{Change, Target},
         flag::{FlagTokenAssets, FlagTokenBundle, flag_token_bundles},
         grid::{
             GRID_HEIGHT, GRID_WIDTH, cursor_to_grid, grid_to_world, grid_world_size, index_to_grid,
         },
-        owner::TileOwners,
+        owner::{OwnerEdit, TileOwners},
         resource::{Atlas, CityKey, CityKind, EditorFallback, ImageFrame, TextureImage, Wc4Assets},
-        tile::{grid_position, tile_summary, water_at},
+        tile::{grid_position, tile_field_names, tile_summary, water_at},
     },
     workspace::{CityNamesRevision, EditorSettings},
 };
@@ -133,19 +135,276 @@ pub(crate) struct ArmyObject {
     pub(crate) grid: IVec2,
 }
 
-/// 待重建渲染的地块集合。
+/// 待重建渲染的图层集合，按文档代次合并。
 #[derive(Resource, Default)]
-pub(crate) struct DirtyTiles(HashSet<IVec2>);
+pub(crate) struct DirtyTiles {
+    /// 待刷项所属的文档代次；旧代次的重建结果直接丢弃。
+    epoch: Option<u64>,
+    /// 需要重建地形网格的地块。
+    tiles: HashSet<IVec2>,
+    /// 需要刷新城市精灵的地块。
+    city_sprites: HashSet<IVec2>,
+    /// 需要刷新城市名称的地块。
+    city_labels: HashSet<IVec2>,
+    /// 需要重建旗帜令牌的地块。
+    armies: HashSet<IVec2>,
+    /// 地块遮罩是否需要更新。
+    mask: bool,
+    /// 省界是否需要重建。
+    province_boundaries: bool,
+    /// 国界是否需要重建。
+    country_boundaries: bool,
+}
+
+/// 一次按代次取出的待刷图层。
+struct DirtyBatch {
+    tiles: HashSet<IVec2>,
+    city_sprites: HashSet<IVec2>,
+    city_labels: HashSet<IVec2>,
+    armies: HashSet<IVec2>,
+    mask: bool,
+}
+
+impl DirtyBatch {
+    /// 没有任何实际待刷项时跳过资源计算。
+    fn is_empty(&self) -> bool {
+        !self.mask
+            && self.tiles.is_empty()
+            && self.city_sprites.is_empty()
+            && self.city_labels.is_empty()
+            && self.armies.is_empty()
+    }
+}
 
 impl DirtyTiles {
-    /// 登记需要重建渲染的地块。
-    pub(crate) fn mark(&mut self, grid: IVec2) {
-        self.0.insert(grid);
+    /// 清空全部待刷项与代次。
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
     }
 
-    /// 清空全部待刷新地块。
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
+    /// 省界系统取用本次代次的省界待刷标记；旧代次直接丢弃。
+    pub(crate) fn take_province_boundaries(&mut self, epoch: u64) -> bool {
+        self.current(epoch) && std::mem::take(&mut self.province_boundaries)
+    }
+
+    /// 国界系统取用本次代次的国界待刷标记；旧代次直接丢弃。
+    pub(crate) fn take_country_boundaries(&mut self, epoch: u64) -> bool {
+        self.current(epoch) && std::mem::take(&mut self.country_boundaries)
+    }
+
+    /// 接受已写入的变更；新代次丢弃旧待刷项，旧代次直接拒绝。
+    fn accept(&mut self, epoch: u64) -> bool {
+        match self.epoch {
+            Some(current) if current == epoch => true,
+            Some(current) if epoch > current => {
+                self.clear();
+                self.epoch = Some(epoch);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.epoch = Some(epoch);
+                true
+            }
+        }
+    }
+
+    /// 判断待刷项是否属于当前代次；过期项整体清空。
+    fn current(&mut self, epoch: u64) -> bool {
+        match self.epoch {
+            Some(current) if current == epoch => true,
+            Some(_) => {
+                self.clear();
+                false
+            }
+            None if self.is_empty() => false,
+            None => {
+                self.epoch = Some(epoch);
+                true
+            }
+        }
+    }
+
+    /// 取走本代次全部图层，边界标记留给各自系统。
+    fn take(&mut self, epoch: u64) -> Option<DirtyBatch> {
+        if !self.current(epoch) {
+            return None;
+        }
+
+        let batch = DirtyBatch {
+            tiles: std::mem::take(&mut self.tiles),
+            city_sprites: std::mem::take(&mut self.city_sprites),
+            city_labels: std::mem::take(&mut self.city_labels),
+            armies: std::mem::take(&mut self.armies),
+            mask: std::mem::take(&mut self.mask),
+        };
+
+        (!batch.is_empty()).then_some(batch)
+    }
+
+    /// 是否存在任何待刷项。
+    fn is_empty(&self) -> bool {
+        !self.mask
+            && !self.province_boundaries
+            && !self.country_boundaries
+            && self.tiles.is_empty()
+            && self.city_sprites.is_empty()
+            && self.city_labels.is_empty()
+            && self.armies.is_empty()
+    }
+
+    fn mark_tile(&mut self, grid: IVec2) {
+        self.tiles.insert(grid);
+    }
+
+    fn mark_city_sprite(&mut self, grid: IVec2) {
+        self.city_sprites.insert(grid);
+    }
+
+    fn mark_city_label(&mut self, grid: IVec2) {
+        self.city_labels.insert(grid);
+    }
+
+    fn mark_army(&mut self, grid: IVec2) {
+        self.armies.insert(grid);
+    }
+
+    fn mark_mask(&mut self) {
+        self.mask = true;
+    }
+
+    fn mark_province_boundaries(&mut self) {
+        self.province_boundaries = true;
+    }
+
+    fn mark_country_boundaries(&mut self) {
+        self.country_boundaries = true;
+    }
+}
+
+/// 按一次已写入的变更登记需要重建的图层。
+///
+/// 读取当前实值复核 `after`，旧代次或已被后续变更覆盖的请求不会产生范围。
+/// 地形、偏移与装饰只影响本格；水陆翻转另外影响遮罩与国界；省份与归属
+/// 通过写入前后的归属解析差分覆盖远端继承格。
+pub(crate) fn mark_change(dirty: &mut DirtyTiles, change: Change, btl: &Btl, bin: &Bin) {
+    if change.before == change.after || !stores(btl, bin, change.target, change.after) {
+        return;
+    }
+    if !dirty.accept(change.epoch) {
+        return;
+    }
+
+    match change.target {
+        Target::Tile {
+            grid,
+            field,
+        } => mark_tile_change(dirty, grid, field, change.before, change.after, btl, bin),
+        Target::Attachment {
+            grid,
+            attachment,
+            field,
+        } => mark_attachment_change(dirty, grid, attachment, field),
+    }
+}
+
+/// 按名称定位固定布局字段，避免在刷新逻辑中复制字段序号。
+fn field_index(names: &[&str], label: &str) -> Option<usize> {
+    names.iter().position(|name| *name == label)
+}
+
+/// 确认变更后的值已实际存储在当前文档中。
+fn stores(btl: &Btl, bin: &Bin, target: Target, value: i32) -> bool {
+    match target {
+        Target::Tile {
+            grid,
+            field,
+        } => crate::wc4::tile::tile_field_value(btl, bin, grid, field) == Some(value),
+        Target::Attachment {
+            grid,
+            attachment,
+            field,
+        } => attachments::number_at(btl, bin, grid, attachment, field)
+            .is_some_and(|number| number.value == value),
+    }
+}
+
+/// 地块字段的视觉影响范围。
+fn mark_tile_change(
+    dirty: &mut DirtyTiles,
+    grid: IVec2,
+    field: usize,
+    before: i32,
+    after: i32,
+    btl: &Btl,
+    bin: &Bin,
+) {
+    let names = tile_field_names();
+
+    if Some(field) == field_index(names, "Terrain") {
+        dirty.mark_tile(grid);
+        // 只有水陆状态翻转才改变遮罩、海岸与国界依赖。
+        if (before == 1) != (after == 1) {
+            dirty.mark_mask();
+            dirty.mark_country_boundaries();
+        }
+    } else if Some(field) == field_index(names, "Province") {
+        dirty.mark_province_boundaries();
+        if let Some(edit) = OwnerEdit::province(grid, before) {
+            mark_owner_diff(dirty, btl, bin, edit);
+        }
+    } else if Some(field) == field_index(names, "Belong") {
+        if let Some(edit) = OwnerEdit::belong(grid, before) {
+            mark_owner_diff(dirty, btl, bin, edit);
+        }
+    } else if crate::wc4::tile::is_terrain(field) {
+        dirty.mark_tile(grid);
+    } else {
+        // 未知场景字段无法判定依赖时保守刷新本格与两类边界。
+        dirty.mark_tile(grid);
+        dirty.mark_mask();
+        dirty.mark_province_boundaries();
+        dirty.mark_country_boundaries();
+    }
+}
+
+/// 用写入前后的归属解析差分覆盖直接改变与远端继承的地块。
+fn mark_owner_diff(dirty: &mut DirtyTiles, btl: &Btl, bin: &Bin, edit: OwnerEdit) {
+    let before = TileOwners::resolve_with(btl, bin, Some(edit));
+    let after = TileOwners::resolve(btl, bin);
+    let changed = before.changed(&after);
+
+    if changed.is_empty() {
+        return;
+    }
+
+    dirty.mark_mask();
+    dirty.mark_country_boundaries();
+    for grid in changed {
+        dirty.mark_tile(grid);
+        dirty.mark_army(grid);
+    }
+}
+
+/// 依附对象的视觉影响范围；未参与渲染的字段不触发任何刷新。
+fn mark_attachment_change(
+    dirty: &mut DirtyTiles,
+    grid: IVec2,
+    attachment: Attachment,
+    field: usize,
+) {
+    if attachment.kind != AttachmentKind::City {
+        return;
+    }
+
+    let names = attachments::field_names(AttachmentKind::City);
+    if Some(field) == field_index(names, "Name") {
+        dirty.mark_city_label(grid);
+    } else if ["Level", "Appearance", "Wonder"]
+        .iter()
+        .any(|label| Some(field) == field_index(names, label))
+    {
+        dirty.mark_city_sprite(grid);
     }
 }
 
@@ -1093,21 +1352,40 @@ pub(crate) fn refresh_tiles(
     armies: Query<(Entity, &ArmyObject)>,
     mut commands: Commands,
 ) {
-    if dirty.0.is_empty() {
+    if dirty.is_empty() {
         return;
     }
 
-    let (Some(render), Some(document), Some(assets)) =
-        (render.as_deref_mut(), document.as_deref(), assets.as_deref())
-    else {
+    let Some(document) = document.as_deref() else {
+        dirty.clear();
         return;
     };
+    if dirty.epoch.is_some_and(|epoch| epoch != document.epoch) {
+        dirty.clear();
+        return;
+    }
 
-    let grids = std::mem::take(&mut dirty.0);
-    let owners = TileOwners::resolve(&document.btl, &document.bin);
+    // 场景资源未就绪时保留待刷项，等下一帧再应用。
+    let (Some(render), Some(assets)) = (render.as_deref_mut(), assets.as_deref()) else {
+        return;
+    };
+    let Some(batch) = dirty.take(document.epoch) else {
+        return;
+    };
+    let DirtyBatch {
+        tiles,
+        city_sprites,
+        city_labels,
+        armies: army_grids,
+        mask,
+    } = batch;
+
+    // 只刷新实际需要的图层；仅城市名称变化不重算归属与遮罩。
+    let owners = (!tiles.is_empty() || !army_grids.is_empty() || mask)
+        .then(|| TileOwners::resolve(&document.btl, &document.bin));
 
     for (entity, object, mesh) in &objects {
-        if !grids.contains(&object.grid) {
+        if !tiles.contains(&object.grid) {
             continue;
         }
 
@@ -1119,66 +1397,86 @@ pub(crate) fn refresh_tiles(
     }
 
     for (entity, army) in &armies {
-        if grids.contains(&army.grid) {
+        if army_grids.contains(&army.grid) {
             commands.entity(entity).try_despawn();
         }
     }
 
-    let scene = TileScene {
-        btl: &document.btl,
-        bin: &document.bin,
-        owners: &owners,
-    };
-    let mut batch = TileBatch::new();
-    let mut tracked = Vec::new();
     let root = render.root;
+    if let Some(owners) = &owners {
+        let scene = TileScene {
+            btl: &document.btl,
+            bin: &document.bin,
+            owners,
+        };
+        let mut tile_batch = TileBatch::new();
+        let mut tracked = Vec::new();
 
-    for grid in &grids {
-        tile_layers(
-            &scene,
-            &assets.terrain,
-            &render.terrain_materials,
-            *grid,
-            root,
-            &mut assets_meshes,
-            &mut tracked,
-            &mut batch,
-        );
-        if let (Some(plant), Some(materials)) = (&assets.plant, &render.plant_materials) {
+        for grid in &tiles {
             tile_layers(
                 &scene,
-                plant,
-                materials,
+                &assets.terrain,
+                &render.terrain_materials,
                 *grid,
                 root,
                 &mut assets_meshes,
                 &mut tracked,
-                &mut batch,
+                &mut tile_batch,
             );
+            if let (Some(plant), Some(materials)) = (&assets.plant, &render.plant_materials) {
+                tile_layers(
+                    &scene,
+                    plant,
+                    materials,
+                    *grid,
+                    root,
+                    &mut assets_meshes,
+                    &mut tracked,
+                    &mut tile_batch,
+                );
+            }
+        }
+        render.meshes.append(&mut tracked);
+        commands.spawn_batch(tile_batch);
+    }
+
+    if !city_sprites.is_empty() || !city_labels.is_empty() {
+        let scene = font
+            .as_deref()
+            .and_then(|font| CityScene::new(&document.btl, &document.bin, assets, font));
+        if let Some(scene) = &scene {
+            let existing =
+                cities.iter().map(|(entity, city)| ((city.index, city.part), entity)).collect();
+            if !city_sprites.is_empty() {
+                refresh_city_sprites(&mut commands, scene, &city_sprites, &existing, root);
+            }
+            if !city_labels.is_empty() {
+                refresh_city_labels(&mut commands, scene, &city_labels, &existing, root);
+            }
+        } else {
+            // 字体或城市资源未就绪时保留待刷项。
+            dirty.city_sprites.extend(city_sprites);
+            dirty.city_labels.extend(city_labels);
         }
     }
-    render.meshes.append(&mut tracked);
-    commands.spawn_batch(batch);
 
-    if let Some(font) = font.as_deref()
-        && let Some(city_scene) = CityScene::new(&document.btl, &document.bin, assets, font)
+    if !army_grids.is_empty()
+        && let Some(owners) = &owners
+        && let Some(army_scene) = ArmyScene::new(&document.btl, &document.bin, assets, owners)
     {
-        let existing =
-            cities.iter().map(|(entity, city)| ((city.index, city.part), entity)).collect();
-        refresh_cities(&mut commands, &city_scene, &grids, &existing, root);
+        refresh_armies(&mut commands, &army_scene, &army_grids, root);
     }
 
-    if let Some(army_scene) = ArmyScene::new(&document.btl, &document.bin, assets, &owners) {
-        refresh_armies(&mut commands, &army_scene, &grids, root);
-    }
-
-    if let Some(mask) = &render.tile_mask {
-        update_tile_mask(&document.btl, &document.bin, &owners, mask, &mut images);
+    if mask
+        && let Some(owners) = &owners
+        && let Some(mask) = &render.tile_mask
+    {
+        update_tile_mask(&document.btl, &document.bin, owners, mask, &mut images);
     }
 }
 
-/// 更新指定地块上的城市实体。
-fn refresh_cities(
+/// 更新指定地块上的城市精灵。
+fn refresh_city_sprites(
     commands: &mut Commands,
     scene: &CityScene,
     grids: &HashSet<IVec2>,
@@ -1193,12 +1491,12 @@ fn refresh_cities(
             continue;
         }
 
-        refresh_city(commands, index, city, grid, scene, existing, root);
+        refresh_city_sprite(commands, index, city, grid, scene, existing, root);
     }
 }
 
-/// 更新单个城市在指定地块上的精灵与名称。
-fn refresh_city(
+/// 更新单个城市的外观精灵，外观字段不影响名称实体。
+fn refresh_city_sprite(
     commands: &mut Commands,
     index: usize,
     city: &City,
@@ -1221,7 +1519,38 @@ fn refresh_city(
         }
         (None, None) => {}
     }
+}
 
+/// 更新指定地块上的城市名称。
+fn refresh_city_labels(
+    commands: &mut Commands,
+    scene: &CityScene,
+    grids: &HashSet<IVec2>,
+    existing: &HashMap<(usize, CityPart), Entity>,
+    root: Entity,
+) {
+    for (index, city) in scene.btl.city_vec.iter().enumerate() {
+        let Some(grid) = scene.grid(city) else {
+            continue;
+        };
+        if !grids.contains(&grid) {
+            continue;
+        }
+
+        refresh_city_label(commands, index, city, grid, scene, existing, root);
+    }
+}
+
+/// 更新单个城市的名称文本，名称字段不影响外观精灵。
+fn refresh_city_label(
+    commands: &mut Commands,
+    index: usize,
+    city: &City,
+    grid: IVec2,
+    scene: &CityScene,
+    existing: &HashMap<(usize, CityPart), Entity>,
+    root: Entity,
+) {
     let label = existing.get(&(index, CityPart::Label)).copied();
     match (scene.name(city), label) {
         (Some(name), Some(entity)) => {
@@ -1671,5 +2000,301 @@ mod tests {
         assert!(world.resource::<Assets<Mesh>>().get(&mesh).is_none());
         assert!(world.resource::<Assets<InstanceMaterial>>().get(&material).is_none());
         assert!(world.resource::<Assets<Image>>().get(&mask).is_none());
+    }
+
+    /// 单行三省，列 1 与列 2 继承列 0 的归属。
+    fn ownership_scene() -> (Btl, Bin) {
+        let btl = Btl {
+            master: crate::wc4::btl_data::Master {
+                map_width: 3,
+                map_height: 1,
+                total_tiles: 3,
+                ..default()
+            },
+            country_vec: (0..3).map(|_| Country::default()).collect(),
+            province_vec: vec![7, 7, 7],
+            belong_vec: vec![1, u8::MAX, u8::MAX],
+            ..default()
+        };
+        let bin = Bin {
+            info: crate::wc4::bin::BinInfo {
+                width: 3,
+                height: 1,
+                ..default()
+            },
+            topographies: vec![crate::wc4::bin::Topography::default(); 3],
+            trailing: Vec::new(),
+        };
+
+        (btl, bin)
+    }
+
+    fn named_tile_field(label: &str) -> usize {
+        field_index(tile_field_names(), label).unwrap()
+    }
+
+    fn named_city_field(label: &str) -> usize {
+        field_index(attachments::field_names(AttachmentKind::City), label).unwrap()
+    }
+
+    fn tile_change(grid: IVec2, field: usize, before: i32, after: i32) -> Change {
+        Change {
+            epoch: 1,
+            target: Target::Tile {
+                grid,
+                field,
+            },
+            before,
+            after,
+        }
+    }
+
+    #[test]
+    fn terrain_offset_only_marks_the_edited_tile() {
+        let (mut btl, mut bin) = ownership_scene();
+        let grid = IVec2::new(1, 0);
+        let field = named_tile_field("Offset X");
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 5));
+
+        let mut dirty = DirtyTiles::default();
+        mark_change(&mut dirty, tile_change(grid, field, 0, 5), &btl, &bin);
+
+        assert_eq!(dirty.tiles, HashSet::from([grid]));
+        assert!(dirty.armies.is_empty());
+        assert!(dirty.city_sprites.is_empty());
+        assert!(!dirty.mask);
+        assert!(!dirty.province_boundaries);
+        assert!(!dirty.country_boundaries);
+    }
+
+    #[test]
+    fn only_a_water_flip_marks_the_mask_and_country_boundaries() {
+        let (mut btl, mut bin) = ownership_scene();
+        let grid = IVec2::new(1, 0);
+        let field = named_tile_field("Terrain");
+
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 1));
+        let mut water = DirtyTiles::default();
+        mark_change(&mut water, tile_change(grid, field, 0, 1), &btl, &bin);
+        assert_eq!(water.tiles, HashSet::from([grid]));
+        assert!(water.mask);
+        assert!(water.country_boundaries);
+        assert!(!water.province_boundaries);
+
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 2));
+        let mut back = DirtyTiles::default();
+        mark_change(&mut back, tile_change(grid, field, 1, 2), &btl, &bin);
+        assert_eq!(back.tiles, HashSet::from([grid]));
+        assert!(back.mask);
+        assert!(back.country_boundaries);
+
+        let mut land = DirtyTiles::default();
+        mark_change(&mut land, tile_change(grid, field, 0, 2), &btl, &bin);
+        assert_eq!(land.tiles, HashSet::from([grid]));
+        assert!(!land.mask);
+        assert!(!land.country_boundaries);
+    }
+
+    #[test]
+    fn belong_change_covers_remote_inheritors() {
+        let (mut btl, mut bin) = ownership_scene();
+        let field = named_tile_field("Belong");
+        let grid = IVec2::new(0, 0);
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 2));
+
+        let mut dirty = DirtyTiles::default();
+        mark_change(&mut dirty, tile_change(grid, field, 1, 2), &btl, &bin);
+
+        let all = HashSet::from([IVec2::new(0, 0), IVec2::new(1, 0), IVec2::new(2, 0)]);
+        assert_eq!(dirty.tiles, all);
+        assert_eq!(dirty.armies, all);
+        assert!(dirty.mask);
+        assert!(dirty.country_boundaries);
+        assert!(!dirty.province_boundaries);
+    }
+
+    #[test]
+    fn belong_change_on_a_non_representative_tile_is_local() {
+        let (mut btl, mut bin) = ownership_scene();
+        let field = named_tile_field("Belong");
+        let grid = IVec2::new(1, 0);
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 2));
+
+        let mut dirty = DirtyTiles::default();
+        mark_change(&mut dirty, tile_change(grid, field, i32::from(u8::MAX), 2), &btl, &bin);
+
+        assert_eq!(dirty.tiles, HashSet::from([grid]));
+        assert_eq!(dirty.armies, HashSet::from([grid]));
+        assert!(dirty.mask);
+        assert!(dirty.country_boundaries);
+    }
+
+    #[test]
+    fn province_change_marks_the_boundary_and_actual_owner_difference() {
+        let (mut btl, mut bin) = ownership_scene();
+        let field = named_tile_field("Province");
+        let grid = IVec2::new(1, 0);
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 8));
+
+        let mut dirty = DirtyTiles::default();
+        mark_change(&mut dirty, tile_change(grid, field, 7, 8), &btl, &bin);
+
+        assert_eq!(dirty.tiles, HashSet::from([grid]));
+        assert_eq!(dirty.armies, HashSet::from([grid]));
+        assert!(dirty.province_boundaries);
+        assert!(dirty.mask);
+        assert!(dirty.country_boundaries);
+    }
+
+    #[test]
+    fn province_change_without_owner_change_only_marks_the_province_boundary() {
+        let (mut btl, mut bin) = ownership_scene();
+        btl.belong_vec = vec![1; 3];
+        let field = named_tile_field("Province");
+        let grid = IVec2::new(1, 0);
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 8));
+
+        let mut dirty = DirtyTiles::default();
+        mark_change(&mut dirty, tile_change(grid, field, 7, 8), &btl, &bin);
+
+        assert!(dirty.tiles.is_empty());
+        assert!(dirty.armies.is_empty());
+        assert!(dirty.province_boundaries);
+        assert!(!dirty.mask);
+        assert!(!dirty.country_boundaries);
+    }
+
+    #[test]
+    fn city_fields_refresh_only_their_visual_layer() {
+        let (mut btl, bin) = ownership_scene();
+        btl.city_vec = vec![City {
+            coordinate: 0,
+            ..default()
+        }];
+        let grid = IVec2::new(0, 0);
+        let attachment = Attachment {
+            kind: AttachmentKind::City,
+            index: 0,
+        };
+
+        let name = named_city_field("Name");
+        assert!(attachments::set_field_value(&mut btl, attachment, name, 1));
+        let mut labels = DirtyTiles::default();
+        mark_change(
+            &mut labels,
+            Change {
+                epoch: 1,
+                target: Target::Attachment {
+                    grid,
+                    attachment,
+                    field: name,
+                },
+                before: 0,
+                after: 1,
+            },
+            &btl,
+            &bin,
+        );
+        assert_eq!(labels.city_labels, HashSet::from([grid]));
+        assert!(labels.city_sprites.is_empty());
+        assert!(labels.tiles.is_empty());
+        assert!(!labels.mask);
+
+        let level = named_city_field("Level");
+        assert!(attachments::set_field_value(&mut btl, attachment, level, 2));
+        let mut sprites = DirtyTiles::default();
+        mark_change(
+            &mut sprites,
+            Change {
+                epoch: 1,
+                target: Target::Attachment {
+                    grid,
+                    attachment,
+                    field: level,
+                },
+                before: 0,
+                after: 2,
+            },
+            &btl,
+            &bin,
+        );
+        assert_eq!(sprites.city_sprites, HashSet::from([grid]));
+        assert!(sprites.city_labels.is_empty());
+        assert!(sprites.tiles.is_empty());
+    }
+
+    #[test]
+    fn fields_without_visual_dependencies_produce_no_refresh() {
+        let (mut btl, bin) = ownership_scene();
+        btl.city_vec = vec![City {
+            coordinate: 0,
+            ..default()
+        }];
+        let grid = IVec2::new(0, 0);
+        let attachment = Attachment {
+            kind: AttachmentKind::City,
+            index: 0,
+        };
+        let hatred = named_city_field("Hatred");
+        assert!(attachments::set_field_value(&mut btl, attachment, hatred, 5));
+
+        let mut dirty = DirtyTiles::default();
+        mark_change(
+            &mut dirty,
+            Change {
+                epoch: 1,
+                target: Target::Attachment {
+                    grid,
+                    attachment,
+                    field: hatred,
+                },
+                before: 0,
+                after: 5,
+            },
+            &btl,
+            &bin,
+        );
+
+        assert!(dirty.is_empty());
+    }
+
+    #[test]
+    fn boundary_flags_merge_within_a_generation_and_drop_stale_ones() {
+        let mut dirty = DirtyTiles::default();
+        assert!(dirty.accept(1));
+        dirty.mark_province_boundaries();
+        dirty.mark_province_boundaries();
+        dirty.mark_tile(IVec2::X);
+
+        assert!(dirty.take_province_boundaries(1));
+        assert!(!dirty.take_province_boundaries(1));
+        assert!(!dirty.take_province_boundaries(2));
+        assert!(dirty.is_empty());
+    }
+
+    #[test]
+    fn mark_change_ignores_requests_whose_value_is_not_stored() {
+        let (btl, bin) = ownership_scene();
+        let grid = IVec2::new(1, 0);
+        let field = named_tile_field("Offset X");
+        let mut dirty = DirtyTiles::default();
+
+        mark_change(&mut dirty, tile_change(grid, field, 0, 5), &btl, &bin);
+
+        assert!(dirty.is_empty());
+    }
+
+    #[test]
+    fn stale_epoch_changes_are_rejected_even_when_the_value_matches() {
+        let (mut btl, mut bin) = ownership_scene();
+        let grid = IVec2::new(1, 0);
+        let field = named_tile_field("Offset X");
+        assert!(crate::wc4::tile::set_tile_field(&mut btl, &mut bin, grid, field, 5));
+
+        let mut dirty = DirtyTiles::default();
+        assert!(dirty.accept(2));
+        mark_change(&mut dirty, tile_change(grid, field, 0, 5), &btl, &bin);
+
+        assert!(dirty.is_empty());
     }
 }

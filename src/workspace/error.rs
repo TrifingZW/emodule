@@ -1,6 +1,39 @@
 //! Workspace 错误类型。
 
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
+
+use super::rel_path::RelPath;
+
+/// 上次输出的核实结果与本次写入结果互不替代。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SaveStatus {
+    pub(super) previous_verified: bool,
+    pub(super) current: WriteStatus,
+}
+
+/// 单个物理文件的写入结果。
+#[derive(Clone, Copy, Debug)]
+pub(super) enum WriteStatus {
+    NotWritten,
+    Written,
+    Unverified,
+    Unchanged,
+}
+
+impl fmt::Display for SaveStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self.current {
+            WriteStatus::NotWritten => "未写",
+            WriteStatus::Written => "已写",
+            WriteStatus::Unverified => "已替换，待核实",
+            WriteStatus::Unchanged => "无需写入（与基线一致）",
+        })?;
+        if self.previous_verified {
+            formatter.write_str("（上次输出已核实）")?;
+        }
+        Ok(())
+    }
+}
 
 /// Workspace 操作失败。
 #[derive(Clone, Debug)]
@@ -26,6 +59,25 @@ impl WorkspaceError {
             message: message.into(),
             path: Some(path.into()),
         }
+    }
+
+    /// 错误和文档反馈共用这一份结果；显示地图表解析出的相对路径。
+    pub(super) fn save<'a>(
+        targets: impl Iterator<Item = (&'a RelPath, SaveStatus)>,
+        failed: usize,
+        cause: Self,
+    ) -> Self {
+        let results = targets
+            .enumerate()
+            .map(|(index, (path, status))| {
+                if index == failed {
+                    format!("{path}：{status}（{}）", cause.message)
+                } else {
+                    format!("{path}：{status}")
+                }
+            })
+            .collect::<Vec<_>>();
+        Self::new(results.join("；"))
     }
 
     /// 为错误补充路径。

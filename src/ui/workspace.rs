@@ -22,15 +22,17 @@ use bevy::{
 use crate::{
     wc4::StageDocument,
     workspace::{
-        AtlasQuality, DirtyPromptRequested, EditorSettings, PendingActionSlot, RelPath, StagePhase,
-        Workspace, WorkspaceCatalog, WorkspaceEpoch, WorkspaceNotice, WorkspacePhase,
-        WorkspaceRequest,
+        AtlasQuality, EditorSettings, PendingActionSlot, PromptId, RelPath, StagePhase, Workspace,
+        WorkspaceCatalog, WorkspaceEpoch, WorkspaceNotice, WorkspacePhase, WorkspaceRequest,
     },
 };
 
 use super::{
     ACCENT, BORDER_RADIUS, BORDER_WIDTH, CONTROL_GAP, INK, LINE, MUTED, SPACE_LG, SPACE_MD,
-    SPACE_SM, SURFACE, VIEWPORT_CLEAR_COLOR, WelcomeViewportDesk, ui_text,
+    SPACE_SM, SURFACE, VIEWPORT_CLEAR_COLOR, WelcomeViewportDesk,
+    inspector::EditSession,
+    menu::{EditGate, HistoryCommand},
+    ui_text,
 };
 
 /// 欢迎/加载遮罩根节点。
@@ -104,8 +106,8 @@ pub(crate) struct RecentWorkspaceDialog;
 struct RecentChoice(std::path::PathBuf);
 
 /// 脏数据确认对话框。
-#[derive(Component, Clone, Default)]
-pub(crate) struct DirtyDialog;
+#[derive(Component, Clone)]
+pub(crate) struct DirtyDialog(PromptId);
 
 /// 提示对话框。
 #[derive(Component, Clone, Default)]
@@ -188,7 +190,7 @@ pub(crate) fn request_open_stage_browser(
         notice.set("尚未打开工作区", "请先打开工作区并等待资源加载完成");
         return;
     }
-    if pending.0.is_some() || !blocking.is_empty() {
+    if pending.prompt().is_some() || !blocking.is_empty() {
         return;
     }
 
@@ -712,120 +714,163 @@ fn choose_recent(
 
 /// 同步脏数据确认对话框。
 pub(crate) fn sync_dirty_dialog(
-    requested: Option<Res<DirtyPromptRequested>>,
     pending: Res<PendingActionSlot>,
-    dialogs: Query<(), With<DirtyDialog>>,
+    document: Option<Res<StageDocument>>,
+    dialogs: Query<(Entity, &DirtyDialog)>,
     mut focus: ResMut<InputFocus>,
     mut commands: Commands,
 ) {
-    if requested.is_none() || pending.0.is_none() || !dialogs.is_empty() {
+    let prompt = pending.prompt();
+    let mut exists = false;
+    for (entity, dialog) in &dialogs {
+        if Some(dialog.0) == prompt {
+            exists = true;
+        } else {
+            commands.entity(entity).try_despawn();
+        }
+    }
+    let Some(id) = prompt.filter(|_| !exists) else {
         return;
+    };
+    let save_only = pending.save_only();
+    let title = if save_only {
+        "保存共享地形"
+    } else {
+        "未保存的修改"
+    };
+    let save_label = if save_only {
+        "保存"
+    } else {
+        "保存并继续"
+    };
+    let discard_display = if save_only {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    let mut message = document
+        .as_deref()
+        .and_then(StageDocument::save_feedback)
+        .unwrap_or(if save_only {
+            "请确认写入范围。"
+        } else {
+            "保存后继续、放弃修改，或取消当前操作。"
+        })
+        .to_owned();
+    if let Some(shared) = document.as_deref().and_then(StageDocument::shared_terrain_notice) {
+        message.push('\n');
+        message.push_str(&shared);
     }
 
     focus.clear();
-    commands.spawn_scene(bsn! {
-        @FeathersDialog {
-            @width: px(440),
-            @contents: bsn_list! {
-                @FeathersDialogHeader
-                Children [
-                    @caption("未保存的修改")
+    commands
+        .spawn_scene(bsn! {
+            @FeathersDialog {
+                @width: px(440),
+                @contents: bsn_list! {
+                    @FeathersDialogHeader
+                    Children [
+                        @caption({title})
+                        --
+                        @FeathersDialogClose
+                    ]
                     --
-                    @FeathersDialogClose
-                ]
-                --
-                @FeathersDialogBody
-                Children [
-                    @caption("当前场景有未保存的修改。")
+                    @FeathersDialogBody
+                    Children [
+                        @caption("当前场景有未保存的修改。")
+                        --
+                        @label_dim({message})
+                    ]
                     --
-                    @label_dim("保存后继续、放弃修改，或取消当前操作。")
-                ]
-                --
-                @FeathersDialogFooter
-                Children [
-                    @FeathersButton {
-                        @caption: bsn! { @caption("取消") },
-                    }
-                    on(cancel_pending_button)
-                    --
-                    @FeathersButton {
-                        @variant: ButtonVariant::Normal,
-                        @caption: bsn! { @caption("放弃修改") },
-                    }
-                    on(confirm_discard)
-                    --
-                    @FeathersButton {
-                        @variant: ButtonVariant::Primary,
-                        @caption: bsn! { @caption("保存并继续") },
-                    }
-                    on(confirm_save)
-                ]
+                    @FeathersDialogFooter
+                    Children [
+                        @FeathersButton {
+                            @caption: bsn! { @caption("取消") },
+                        }
+                        on(cancel_pending_button)
+                        --
+                        Node { display: discard_display }
+                        Children [
+                            @FeathersButton {
+                                @variant: ButtonVariant::Normal,
+                                @caption: bsn! { @caption("放弃修改") },
+                            }
+                            on(confirm_discard)
+                        ]
+                        --
+                        @FeathersButton {
+                            @variant: ButtonVariant::Primary,
+                            @caption: bsn! { @caption({save_label}) },
+                        }
+                        on(confirm_save)
+                    ]
+                }
             }
+            ModalDialog
+            on(cancel_pending)
+        })
+        .insert(DirtyDialog(id));
+}
+
+/// 从实际触发按钮所属的弹窗读取确认编号。
+fn dirty_prompt_id(
+    mut entity: Entity,
+    dialogs: &Query<&DirtyDialog>,
+    parents: &Query<&ChildOf>,
+) -> Option<PromptId> {
+    loop {
+        if let Ok(dialog) = dialogs.get(entity) {
+            return Some(dialog.0);
         }
-        DirtyDialog
-        ModalDialog
-        on(cancel_pending)
-    });
+        entity = parents.get(entity).ok()?.parent();
+    }
 }
 
 /// 保存并继续。
 fn confirm_save(
-    _: On<Activate>,
-    dialogs: Query<Entity, With<DirtyDialog>>,
+    activate: On<Activate>,
+    dialogs: Query<&DirtyDialog>,
+    parents: Query<&ChildOf>,
     mut requests: MessageWriter<WorkspaceRequest>,
-    mut commands: Commands,
 ) {
-    requests.write(WorkspaceRequest::ConfirmSave);
-    for dialog in &dialogs {
-        commands.entity(dialog).try_despawn();
+    if let Some(id) = dirty_prompt_id(activate.event_target(), &dialogs, &parents) {
+        requests.write(WorkspaceRequest::ConfirmSave(id));
     }
-    commands.remove_resource::<DirtyPromptRequested>();
 }
 
 /// 放弃修改并继续。
 fn confirm_discard(
-    _: On<Activate>,
-    dialogs: Query<Entity, With<DirtyDialog>>,
+    activate: On<Activate>,
+    dialogs: Query<&DirtyDialog>,
+    parents: Query<&ChildOf>,
     mut requests: MessageWriter<WorkspaceRequest>,
-    mut commands: Commands,
 ) {
-    requests.write(WorkspaceRequest::ConfirmDiscard);
-    for dialog in &dialogs {
-        commands.entity(dialog).try_despawn();
+    if let Some(id) = dirty_prompt_id(activate.event_target(), &dialogs, &parents) {
+        requests.write(WorkspaceRequest::ConfirmDiscard(id));
     }
-    commands.remove_resource::<DirtyPromptRequested>();
 }
 
-/// 取消挂起操作。
+/// 通过关闭按钮或 Esc 取消当前弹窗的请求。
 fn cancel_pending(
-    _: On<RequestClose>,
-    dialogs: Query<Entity, With<DirtyDialog>>,
-    mut pending: ResMut<PendingActionSlot>,
+    close: On<RequestClose>,
+    dialogs: Query<&DirtyDialog>,
     mut requests: MessageWriter<WorkspaceRequest>,
-    mut commands: Commands,
 ) {
-    pending.0 = None;
-    requests.write(WorkspaceRequest::CancelPending);
-    for dialog in &dialogs {
-        commands.entity(dialog).try_despawn();
+    if let Ok(dialog) = dialogs.get(close.event_target()) {
+        requests.write(WorkspaceRequest::CancelPending(dialog.0));
     }
-    commands.remove_resource::<DirtyPromptRequested>();
 }
 
-/// 取消按钮动作。
+/// 通过确认框的取消按钮取消对应请求。
 fn cancel_pending_button(
-    _: On<Activate>,
-    dialogs: Query<Entity, With<DirtyDialog>>,
-    mut pending: ResMut<PendingActionSlot>,
+    activate: On<Activate>,
+    dialogs: Query<&DirtyDialog>,
+    parents: Query<&ChildOf>,
     mut requests: MessageWriter<WorkspaceRequest>,
-    mut commands: Commands,
 ) {
-    pending.0 = None;
-    requests.write(WorkspaceRequest::CancelPending);
-    for dialog in &dialogs {
-        commands.entity(dialog).try_despawn();
+    if let Some(id) = dirty_prompt_id(activate.event_target(), &dialogs, &parents) {
+        requests.write(WorkspaceRequest::CancelPending(id));
     }
-    commands.remove_resource::<DirtyPromptRequested>();
 }
 
 /// 同步提示对话框。
@@ -905,29 +950,77 @@ pub(crate) fn close_dialogs_on_workspace_change(
     }
 }
 
-/// 处理 Workspace 快捷键。
+/// macOS 使用 Command，其余桌面平台使用 Control。
+fn primary_modifier(keys: &ButtonInput<KeyCode>) -> bool {
+    if cfg!(target_os = "macos") {
+        keys.pressed(KeyCode::SuperLeft) || keys.pressed(KeyCode::SuperRight)
+    } else {
+        keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight)
+    }
+}
+
+/// 文本控件及其子控件保留自己的撤销和重做。
+fn text_focused(
+    focus: &InputFocus,
+    text_inputs: &Query<(), With<EditableText>>,
+    parents: &Query<&ChildOf>,
+) -> bool {
+    focus.get().is_some_and(|entity| {
+        text_inputs.contains(entity)
+            || parents.iter_ancestors(entity).any(|parent| text_inputs.contains(parent))
+    })
+}
+
+/// 只识别平台约定的文档快捷键，不截获 Alt 组合键。
+fn history_shortcut(keys: &ButtonInput<KeyCode>, in_text: bool) -> Option<HistoryCommand> {
+    if in_text
+        || !primary_modifier(keys)
+        || keys.pressed(KeyCode::AltLeft)
+        || keys.pressed(KeyCode::AltRight)
+    {
+        return None;
+    }
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if keys.just_pressed(KeyCode::KeyZ) {
+        return Some(if shift {
+            HistoryCommand::Redo
+        } else {
+            HistoryCommand::Undo
+        });
+    }
+    (cfg!(target_os = "windows") && !shift && keys.just_pressed(KeyCode::KeyY))
+        .then_some(HistoryCommand::Redo)
+}
+
+/// 处理工作区及文档快捷键；保存请求仍在 Last 收尾后执行。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn workspace_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
     text_inputs: Query<(), With<EditableText>>,
+    parents: Query<&ChildOf>,
     phase: Res<WorkspacePhase>,
     catalog: Option<Res<WorkspaceCatalog>>,
     document: Option<Res<StageDocument>>,
-    pending: Res<PendingActionSlot>,
-    modals: Query<(), With<ModalDialog>>,
+    gate: EditGate,
+    mut session: ResMut<EditSession>,
     mut commands: Commands,
     mut requests: MessageWriter<WorkspaceRequest>,
 ) {
-    if pending.0.is_some() || !modals.is_empty() {
+    if gate.modal() {
         return;
     }
 
-    let control = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let primary = primary_modifier(&keys);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let text_focused = focus.get().is_some_and(|entity| text_inputs.contains(entity));
+    let in_text = text_focused(&focus, &text_inputs, &parents);
+    // 非法草稿必须修正或取消后才能保存、关闭或切换到其他场景。
+    let blocked = session.blocked();
+    if let Some(command) = history_shortcut(&keys, in_text) {
+        command.request(&gate, &mut session, document.as_deref());
+    }
 
-    if control && keys.just_pressed(KeyCode::KeyO) {
+    if !blocked && primary && keys.just_pressed(KeyCode::KeyO) {
         if shift {
             if *phase == WorkspacePhase::Ready && catalog.is_some() {
                 spawn_stage_browser(&mut commands);
@@ -936,18 +1029,19 @@ pub(crate) fn workspace_shortcuts(
             requests.write(WorkspaceRequest::PickFolder);
         }
     }
-    if control && keys.just_pressed(KeyCode::KeyS) {
+    if !blocked && primary && keys.just_pressed(KeyCode::KeyS) {
         requests.write(WorkspaceRequest::Save);
     }
-    if control && keys.just_pressed(KeyCode::KeyW) {
+    if !blocked && primary && keys.just_pressed(KeyCode::KeyW) {
         requests.write(WorkspaceRequest::Close);
     }
-    if keys.just_pressed(KeyCode::F5) {
+    if !blocked && keys.just_pressed(KeyCode::F5) {
         requests.write(WorkspaceRequest::ReloadStage);
     }
 
     // 文本编辑时方向键由输入框处理，不切换场景。
-    if !text_focused
+    if !blocked
+        && !in_text
         && (keys.just_pressed(KeyCode::PageDown) || keys.just_pressed(KeyCode::PageUp))
         && let (Some(catalog), Some(document)) = (catalog.as_deref(), document.as_deref())
     {
@@ -1383,6 +1477,56 @@ pub(crate) struct QualityChoice(pub(crate) AtlasQuality);
 mod tests {
     use super::*;
     use crate::workspace::catalog::StageEntry;
+
+    /// 文本子控件聚焦时，撤销与翻页均留给输入框。
+    #[test]
+    fn focus_in_text_descendants_is_text_focus() {
+        use bevy::ecs::system::SystemState;
+
+        let mut world = World::new();
+        let root = world.spawn(EditableText::default()).id();
+        let child = world.spawn(ChildOf(root)).id();
+        let leaf = world.spawn(ChildOf(child)).id();
+        let other = world.spawn_empty().id();
+        let mut state =
+            SystemState::<(Query<(), With<EditableText>>, Query<&ChildOf>)>::new(&mut world);
+        let (inputs, parents) = state.get(&world).unwrap();
+        for entity in [root, child, leaf] {
+            assert!(text_focused(&InputFocus::from_entity(entity), &inputs, &parents));
+        }
+        assert!(!text_focused(&InputFocus::from_entity(other), &inputs, &parents));
+    }
+
+    /// 主修饰键、Shift 和 Windows 别名遵循平台约定。
+    #[test]
+    fn history_keys_respect_platform_and_text_focus() {
+        let mut keys = ButtonInput::default();
+        let primary = if cfg!(target_os = "macos") {
+            KeyCode::SuperRight
+        } else {
+            KeyCode::ControlRight
+        };
+        keys.press(KeyCode::KeyZ);
+        assert_eq!(history_shortcut(&keys, false), None);
+        keys.press(primary);
+        assert_eq!(history_shortcut(&keys, false), Some(HistoryCommand::Undo));
+        assert_eq!(history_shortcut(&keys, true), None);
+        keys.press(KeyCode::ShiftLeft);
+        assert_eq!(history_shortcut(&keys, false), Some(HistoryCommand::Redo));
+        assert_eq!(history_shortcut(&keys, true), None);
+        keys.press(KeyCode::AltRight);
+        assert_eq!(history_shortcut(&keys, false), None);
+        let mut keys = ButtonInput::default();
+        keys.press(primary);
+        keys.press(KeyCode::KeyY);
+        assert_eq!(
+            history_shortcut(&keys, false),
+            cfg!(target_os = "windows").then_some(HistoryCommand::Redo)
+        );
+        assert_eq!(history_shortcut(&keys, true), None);
+        keys.press(KeyCode::ShiftLeft);
+        assert_eq!(history_shortcut(&keys, false), None);
+    }
 
     /// 加载时遮住旧文档，失败后仍能回到尚未替换的文档。
     #[test]

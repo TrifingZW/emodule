@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 
 use bevy::{
+    clipboard::Clipboard,
+    ecs::system::SystemParam,
     feathers::{
         containers::{group, group_body, group_header, pane, pane_body, pane_header},
         controls::{FeathersNumberInput, NumberInputStep, NumberInputValue},
@@ -10,26 +12,34 @@ use bevy::{
         theme::{ThemeBackgroundColor, ThemeBorderColor, ThemeTextColor},
         tokens,
     },
+    input_focus::{FocusCause, InputFocus},
     math::Rot2,
-    picking::{Pickable, events::PointerClick},
+    picking::{
+        Pickable,
+        events::{PointerCancel, PointerClick, PointerDragEnd, PointerDragStart},
+        pointer::PointerButton,
+    },
     prelude::*,
-    text::EditableText,
+    text::{EditableText, FontCx, LayoutCx, TextEdit, TextReadWriteMode},
     ui::{Overflow, OverflowAxis},
     ui_widgets::{ScrollArea, ValueChange},
+    window::WindowFocused,
 };
 
-use bevy::input_focus::InputFocus;
-
-use crate::wc4::{
-    Attachment, DirtyTiles, StageDocument, TileOwners, TileSummary, attachments_at, field_names,
-    field_value, set_field_value, set_tile_field, tile_field_names, tile_field_value, tile_summary,
-};
 use crate::{
     state::{DetailsDirty, SelectedTile},
-    workspace::{StagePhase, WorkspacePhase},
+    wc4::{
+        Attachment, DirtyTiles, StageDocument, TileSummary, attachments_at, cancel_edit,
+        edit::{self, Target},
+        field_names, finish_edit, preview_edit, replay_edit, tile_field_names, tile_summary,
+    },
+    workspace::WorkspaceNotice,
 };
 
-use super::{BORDER_WIDTH, INSPECTOR_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM};
+use super::{
+    BORDER_WIDTH, INSPECTOR_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM,
+    menu::{EditGate, HistoryCommand},
+};
 
 /// 字段输入框宽度（逻辑像素）。
 const FIELD_INPUT_WIDTH: f32 = 96.0;
@@ -48,6 +58,8 @@ const GROUP_HEADER_HEIGHT: f32 = 28.0;
 /// Feathers 以 `步长 × 0.01` 换算每像素的数值增量，默认整数步长需要拖动
 /// 100 像素才改变 1；此处提高到 20，使 5 像素对应 1 个数值。
 const FIELD_DRAG_STEP: f64 = 20.0;
+/// 空串、单独符号或溢出的统一提示。
+const INVALID_INPUT: &str = "请输入有效的 32 位整数，或按 Esc 取消";
 
 /// 标记地块信息分组容器。
 #[derive(Component, Clone, Default)]
@@ -92,28 +104,200 @@ struct GroupHeader {
 #[derive(Component, Clone, Default)]
 struct GroupMarker;
 
-/// 绑定到地块字段的输入框。
-#[derive(Component, Clone, Copy)]
-pub(crate) struct TileField {
-    /// 字段所属地块的网格坐标。
-    grid: IVec2,
-    /// 字段下标。
-    field: usize,
-    /// 所属场景代际。
+/// 控件实体只用于回显和过滤迟到事件，历史只记录文档目标。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Input {
+    root: Entity,
     epoch: u64,
+    target: Target,
 }
 
-/// 绑定到依附对象字段的输入框。
-#[derive(Component, Clone, Copy)]
-pub(crate) struct AttachmentField {
-    /// 字段所属地块的网格坐标。
-    grid: IVec2,
-    /// 字段所属的依附实例。
-    attachment: Attachment,
-    /// 字段下标。
-    field: usize,
-    /// 所属场景代际。
-    epoch: u64,
+impl Input {
+    /// 取旧控件绑定的场景格，不借用新选区定位。
+    fn grid(self) -> IVec2 {
+        match self.target {
+            Target::Tile {
+                grid,
+                ..
+            }
+            | Target::Attachment {
+                grid,
+                ..
+            } => grid,
+        }
+    }
+}
+
+/// 记录上次接收或主动回填的文本，光标和布局变化不算改字。
+#[derive(Component)]
+pub(crate) struct Field {
+    input: Input,
+    displayed: String,
+}
+
+impl Field {
+    /// 回显也走同一个去重入口，先登记再交给 Feathers 排队。
+    fn changed(&mut self, text: String) -> bool {
+        if self.displayed == text {
+            return false;
+        }
+        self.displayed = text;
+        true
+    }
+}
+
+/// 只有文本手势需要在非法终值时找回输入焦点。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Source {
+    Text(Entity),
+    Drag,
+}
+
+/// 一个尚未提交的输入手势；实值和起值由文档历史持有。
+struct Gesture {
+    input: Input,
+    id: u64,
+    source: Source,
+    last: Option<i32>,
+    error: Option<&'static str>,
+}
+
+/// Feathers 观察者只排队，不在回调中改变文档。
+struct NumberChange {
+    input: Input,
+    value: i32,
+    is_final: bool,
+}
+
+/// 单文档检查器会话，随文档成功替换或关闭而重置。
+#[derive(Resource, Default)]
+pub(crate) struct EditSession {
+    next: u64,
+    current: Option<Gesture>,
+    values: Vec<NumberChange>,
+    header: Option<Entity>,
+    history: Option<(u64, HistoryCommand)>,
+    /// 取消后忽略仍被按住的拖柄，直到下一次拖动开始。
+    suppressed: Option<Input>,
+}
+
+impl EditSession {
+    /// 有未结束的输入时不允许自动重载。
+    pub(crate) fn active(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// 非法草稿或应用失败时拒绝依赖终值的操作。
+    pub(crate) fn blocked(&self) -> bool {
+        self.problem().is_some()
+    }
+
+    /// 状态栏和工作区操作共用同一条拒绝原因。
+    pub(crate) fn problem(&self) -> Option<&'static str> {
+        self.current.as_ref().and_then(|gesture| gesture.error)
+    }
+
+    /// 同帧菜单与快捷键最多执行一条历史命令。
+    pub(super) fn request_history(&mut self, epoch: u64, command: HistoryCommand) {
+        self.history.get_or_insert((epoch, command));
+    }
+
+    /// 文档成功替换或关闭后丢弃旧手势、回执与草稿。
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 在保存、取切换来源或换目标之前收尾；拒绝时不丢草稿。
+    pub(crate) fn finish_for_action(
+        &mut self,
+        document: &mut StageDocument,
+    ) -> Result<(), &'static str> {
+        let Some(gesture) = &self.current else {
+            return Ok(());
+        };
+        if gesture.input.epoch != document.epoch {
+            return Err("编辑所属场景已更换");
+        }
+        if let Some(error) = gesture.error {
+            return Err(error);
+        }
+        finish_edit(document);
+        self.current = None;
+        Ok(())
+    }
+
+    /// 首次拖动或真实改字分配手势号，换目标必须先成功结束旧手势。
+    fn begin(
+        &mut self,
+        document: &mut StageDocument,
+        input: Input,
+        source: Source,
+    ) -> Result<&mut Gesture, &'static str> {
+        if input.epoch != document.epoch {
+            return Err("编辑所属场景已更换");
+        }
+        if !self.current.as_ref().is_some_and(|g| g.input == input && g.source == source) {
+            self.finish_for_action(document)?;
+            self.next = self.next.wrapping_add(1);
+        }
+        let id = self.next;
+        Ok(self.current.get_or_insert(Gesture {
+            input,
+            id,
+            source,
+            last: None,
+            error: None,
+        }))
+    }
+
+    /// 空串、单独符号和溢出只留在控件里；修正后可继续同一手势。
+    fn preview(
+        &mut self,
+        document: &mut StageDocument,
+        dirty: &mut DirtyTiles,
+        input: Input,
+        source: Source,
+        value: Option<i32>,
+    ) -> Result<i32, &'static str> {
+        let gesture = self.begin(document, input, source)?;
+        let Some(value) = value else {
+            gesture.error = Some(INVALID_INPUT);
+            return Err(INVALID_INPUT);
+        };
+        let result = if gesture.last == Some(value) && gesture.error.is_none() {
+            edit::value(document, input.target).ok_or("编辑目标已失效")
+        } else {
+            preview_edit(document, dirty, input.epoch, gesture.id, input.target, value)
+        };
+        gesture.last = Some(value);
+        gesture.error = result.err();
+        result
+    }
+
+    /// 只有恢复成功才释放会话；仍在进行的拖动不能重新写回。
+    fn cancel(
+        &mut self,
+        document: &mut StageDocument,
+        dirty: &mut DirtyTiles,
+    ) -> Result<(), &'static str> {
+        let Some(gesture) = &mut self.current else {
+            return Ok(());
+        };
+        if gesture.input.epoch != document.epoch {
+            return Err("编辑所属场景已更换");
+        }
+        let input = gesture.input;
+        let source = gesture.source;
+        if let Err(error) = cancel_edit(document, dirty) {
+            gesture.error = Some(error);
+            return Err(error);
+        }
+        if source == Source::Drag {
+            self.suppressed = Some(input);
+        }
+        self.current = None;
+        Ok(())
+    }
 }
 
 /// 构建检查器面板。
@@ -325,18 +509,26 @@ pub(crate) fn update_tile_details(
     tile_group: Query<(Entity, &GroupCollapseState), With<TileGroup>>,
     details: Query<Entity, With<TileDetails>>,
     groups: Query<(Entity, &GroupCollapseState), With<AttachmentGroups>>,
+    session: Res<EditSession>,
+    fields: Query<(), With<Field>>,
+    parents: Query<&ChildOf>,
     mut focus: ResMut<InputFocus>,
     mut details_dirty: ResMut<DetailsDirty>,
     mut commands: Commands,
 ) {
-    details_dirty.0 = false;
+    if session.active() {
+        return;
+    }
     let (Ok((tile_group, tile_state)), Ok((groups, group_state))) =
         (tile_group.single(), groups.single())
     else {
         return;
     };
 
-    if focus.get().is_some() {
+    details_dirty.0 = false;
+    if let Some(entity) = focus.get()
+        && (fields.contains(entity) || parents.iter_ancestors(entity).any(|e| fields.contains(e)))
+    {
         focus.clear();
     }
 
@@ -368,22 +560,31 @@ pub(crate) fn update_tile_details(
     rebuild_groups(&mut commands, groups, group_state, grid, document.as_deref(), &attachments);
 }
 
-/// 切换分组主体的显示状态，并持久化折叠状态。
-fn toggle_group(
-    click: On<PointerClick>,
-    headers: Query<&GroupHeader>,
-    mut bodies: Query<&mut Node>,
-    mut markers: Query<&mut UiTransform, With<GroupMarker>>,
-    mut owners: Query<&mut GroupCollapseState>,
-    mut focus: ResMut<InputFocus>,
-) {
-    let Ok(header) = headers.get(click.event_target()) else {
+/// 先登记点击，避免在本帧末字符生效前折叠或清焦。
+fn toggle_group(click: On<PointerClick>, mut session: ResMut<EditSession>) {
+    if click.button == PointerButton::Primary {
+        session.header = Some(click.event_target());
+    }
+}
+
+/// 分组的持久状态及对应的可见节点。
+#[derive(SystemParam)]
+pub(crate) struct Groups<'w, 's> {
+    headers: Query<'w, 's, &'static GroupHeader>,
+    bodies: Query<'w, 's, &'static mut Node>,
+    markers: Query<'w, 's, &'static mut UiTransform, With<GroupMarker>>,
+    owners: Query<'w, 's, &'static mut GroupCollapseState>,
+}
+
+/// 仅在旧手势成功收尾后切换分组。
+fn apply_toggle(groups: &mut Groups, entity: Entity) {
+    let Ok(header) = groups.headers.get(entity) else {
         return;
     };
-    let Ok(mut body) = bodies.get_mut(header.body) else {
+    let Ok(mut body) = groups.bodies.get_mut(header.body) else {
         return;
     };
-    let Ok(mut state) = owners.get_mut(header.owner) else {
+    let Ok(mut state) = groups.owners.get_mut(header.owner) else {
         return;
     };
 
@@ -400,11 +601,7 @@ fn toggle_group(
         Display::Flex
     };
 
-    if collapsed && focus.get().is_some() {
-        focus.clear();
-    }
-
-    if let Ok(mut marker) = markers.get_mut(header.marker) {
+    if let Ok(mut marker) = groups.markers.get_mut(header.marker) {
         marker.rotation = if collapsed {
             Rot2::turn_fraction(0.75)
         } else {
@@ -413,156 +610,321 @@ fn toggle_group(
     }
 }
 
-/// 将地块字段的编辑结果写回地图数据并同步输入框。
-fn on_tile_field(
-    change: On<ValueChange<i32>>,
-    fields: Query<&TileField>,
-    stage_phase: Res<StagePhase>,
-    workspace_phase: Res<WorkspacePhase>,
-    document: Option<ResMut<StageDocument>>,
-    mut dirty: ResMut<DirtyTiles>,
-    mut commands: Commands,
-) {
-    if *stage_phase == StagePhase::Preparing || *workspace_phase != WorkspacePhase::Ready {
-        return;
-    }
+/// 拖动只需本帧末值。回车及失焦也发 final，但它们的文本可能尚未排空。
+fn on_field(change: On<ValueChange<i32>>, fields: Query<&Field>, mut session: ResMut<EditSession>) {
     let Ok(field) = fields.get(change.event_target()) else {
         return;
     };
-    let Some(mut document) = document else {
-        return;
-    };
-    if document.epoch != field.epoch {
+    let input = field.input;
+    let pending = session.values.last().is_some_and(|v| v.input == input && !v.is_final);
+    if change.is_final && !pending && !session.dragging(input) {
         return;
     }
-
-    let stored = apply_tile_field(&mut document, &mut dirty, field, change.value);
-    sync_input(&mut commands, change.event_target(), stored);
+    let value = NumberChange {
+        input,
+        value: change.value,
+        is_final: change.is_final,
+    };
+    if pending {
+        session.values.pop();
+    }
+    session.values.push(value);
 }
 
-/// 将依附字段的编辑结果写回场景数据并同步输入框。
-fn on_attachment_field(
-    change: On<ValueChange<i32>>,
-    fields: Query<&AttachmentField>,
-    stage_phase: Res<StagePhase>,
-    workspace_phase: Res<WorkspacePhase>,
-    document: Option<ResMut<StageDocument>>,
-    mut dirty: ResMut<DirtyTiles>,
-    mut commands: Commands,
-) {
-    if *stage_phase == StagePhase::Preparing || *workspace_phase != WorkspacePhase::Ready {
-        return;
+impl EditSession {
+    /// 迟到的结束通知不能关闭别的控件或新的文本手势。
+    fn dragging(&self, input: Input) -> bool {
+        self.current.as_ref().is_some_and(|g| g.input == input && g.source == Source::Drag)
     }
-    let Ok(field) = fields.get(change.event_target()) else {
-        return;
-    };
-    let Some(mut document) = document else {
-        return;
-    };
-    if document.epoch != field.epoch {
-        return;
-    }
-
-    let stored = apply_attachment_field(&mut document, &mut dirty, field, change.value);
-    sync_input(&mut commands, change.event_target(), stored);
 }
 
-/// 文本编辑过程中即时写回字段，无需等待回车或失焦。
-pub(crate) fn write_fields_from_text(
-    changed: Query<(&EditableText, &ChildOf), Changed<EditableText>>,
-    tile_fields: Query<&TileField>,
-    attachment_fields: Query<&AttachmentField>,
-    stage_phase: Res<StagePhase>,
-    workspace_phase: Res<WorkspacePhase>,
-    document: Option<ResMut<StageDocument>>,
-    mut dirty: ResMut<DirtyTiles>,
-) {
-    if *stage_phase == StagePhase::Preparing || *workspace_phase != WorkspacePhase::Ready {
-        return;
+/// 只处理检查器自己的文本队列，不提前消费搜索框等控件的输入。
+#[derive(SystemParam)]
+pub(crate) struct InspectorInputs<'w, 's> {
+    fields: Query<'w, 's, (&'static mut Field, &'static NumberInputValue)>,
+    texts:
+        Query<'w, 's, (Entity, &'static ChildOf, &'static mut EditableText), Changed<EditableText>>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    modes: Query<'w, 's, &'static TextReadWriteMode>,
+    focus: ResMut<'w, InputFocus>,
+    fonts: ResMut<'w, FontCx>,
+    layout: ResMut<'w, LayoutCx>,
+    clipboard: ResMut<'w, Clipboard>,
+}
+
+impl InspectorInputs<'_, '_> {
+    /// 拖柄与文本框的后代都定位到同一个字段根节点。
+    fn input(&self, entity: Entity) -> Option<Input> {
+        std::iter::once(entity)
+            .chain(self.parents.iter_ancestors(entity))
+            .find_map(|e| self.fields.get(e).ok().map(|(field, _)| field.input))
     }
-    let Some(mut document) = document else {
-        return;
-    };
 
-    for (text, child_of) in &changed {
-        let text = text.value().to_string();
-        let Some(value) = text.trim().parse::<i32>().ok() else {
-            continue;
-        };
-        let root = child_of.parent();
-
-        if let Ok(field) = tile_fields.get(root)
-            && field.epoch == document.epoch
-        {
-            apply_tile_field(&mut document, &mut dirty, field, value);
-        } else if let Ok(field) = attachment_fields.get(root)
-            && field.epoch == document.epoch
-        {
-            apply_attachment_field(&mut document, &mut dirty, field, value);
+    /// 编辑模式中的拖动仅改变文字选区。
+    fn scrubber(&self, entity: Entity) -> Option<Input> {
+        let text = self.parents.get(entity).ok()?.parent();
+        if self.modes.get(text).ok()? != &TextReadWriteMode::Static {
+            return None;
         }
-    }
-}
-
-/// 写入地块字段，返回实际存储值。
-fn apply_tile_field(
-    document: &mut StageDocument,
-    dirty: &mut DirtyTiles,
-    field: &TileField,
-    value: i32,
-) -> Option<i32> {
-    let before = tile_field_value(&document.btl, &document.bin, field.grid, field.field);
-    let owners_before =
-        (field.field >= 12).then(|| TileOwners::resolve(&document.btl, &document.bin));
-    if !set_tile_field(&mut document.btl, &mut document.bin, field.grid, field.field, value) {
-        return None;
+        self.input(text)
     }
 
-    let stored = tile_field_value(&document.btl, &document.bin, field.grid, field.field);
-    if stored != before {
-        dirty.mark(field.grid);
-        if field.field < 12 {
-            document.mark_bin_dirty();
-        } else {
-            if let Some(owners_before) = owners_before {
-                let owners_after = TileOwners::resolve(&document.btl, &document.bin);
-                for grid in owners_before.changed(&owners_after) {
-                    dirty.mark(grid);
-                }
+    /// 原生桌面粘贴同步完成，必须在 Last 保存以及清焦之前消费本帧队列。
+    fn read_text(
+        &mut self,
+        epoch: u64,
+        ready: bool,
+        session: &EditSession,
+    ) -> Vec<(Input, Entity, Option<i32>)> {
+        let active = session.current.as_ref().map(|g| g.input);
+        let mut edits = Vec::new();
+        for (entity, parent, mut text) in &mut self.texts {
+            // 字段根可能隔着 Feathers 的文本框容器，与拖柄一样按祖先定位。
+            let start = parent.parent();
+            let Some(root) = std::iter::once(start)
+                .chain(self.parents.iter_ancestors(start))
+                .find(|&entity| self.fields.contains(entity))
+            else {
+                continue;
+            };
+            let Ok((mut field, number)) = self.fields.get_mut(root) else {
+                continue;
+            };
+            let input = field.input;
+            if input.epoch != epoch {
+                continue;
             }
-            document.mark_btl_dirty();
+            // Feathers 再次点击拖柄会用旧数值覆盖非法草稿，只移除这对程序编辑。
+            if session.blocked()
+                && active == Some(input)
+                && let [TextEdit::SelectAll, TextEdit::Insert(digits), TextEdit::MoveToPoint(_), ..] =
+                    text.pending_edits.as_slice()
+                && digits.as_str() == number.to_string()
+            {
+                text.pending_edits.drain(..2);
+            }
+            if !text.pending_edits.is_empty() || text.pending_paste.is_some() {
+                text.apply_pending_edits(
+                    &mut self.fonts,
+                    &mut self.layout.0,
+                    &mut self.clipboard,
+                    |_| true,
+                );
+            }
+            let raw = text.value().to_string();
+            if raw == field.displayed {
+                continue;
+            }
+            if !ready || (session.blocked() && active != Some(input)) {
+                text.clear();
+                text.queue_edit(TextEdit::Insert(field.displayed.as_str().into()));
+                continue;
+            }
+            let value = raw.trim().parse::<i32>().ok();
+            field.changed(raw);
+            edits.push((input, entity, value));
+        }
+        // 同帧跨字段时，旧目标的末字符必须先于新目标提交。
+        edits.sort_by_key(|(input, ..)| Some(*input) != active);
+        edits
+    }
+
+    /// 先登记预期文本，避免 Feathers 的 Insert 回填再开启一次编辑。
+    fn echo(&mut self, commands: &mut Commands, input: Input, stored: i32) {
+        let Ok((mut field, number)) = self.fields.get_mut(input.root) else {
+            return;
+        };
+        if field.input != input {
+            return;
+        }
+        let value = NumberInputValue::I32(stored);
+        if field.changed(stored.to_string()) || *number != value {
+            commands.entity(input.root).try_insert(value);
         }
     }
 
-    stored
+    /// 非法终值不能因换格、切换焦点或 Enter 进入静态模式而消失。
+    fn keep_draft(
+        &mut self,
+        gesture: &Gesture,
+        selected: &mut SelectedTile,
+        commands: &mut Commands,
+    ) {
+        *selected = SelectedTile::at(gesture.input.grid());
+        let Source::Text(text) = gesture.source else {
+            return;
+        };
+        let Ok(mode) = self.modes.get(text) else {
+            return;
+        };
+        if *mode != TextReadWriteMode::Editable {
+            commands.entity(text).try_insert(TextReadWriteMode::Editable);
+        }
+        if self.focus.get() != Some(text) {
+            self.focus.set(text, FocusCause::Navigated);
+        }
+    }
 }
 
-/// 写入依附字段，返回实际存储值。
-fn apply_attachment_field(
-    document: &mut StageDocument,
-    dirty: &mut DirtyTiles,
-    field: &AttachmentField,
-    value: i32,
-) -> Option<i32> {
-    let before = field_value(&document.btl, field.attachment, field.field);
-    if !set_field_value(&mut document.btl, field.attachment, field.field, value) {
-        return None;
-    }
-
-    let stored = field_value(&document.btl, field.attachment, field.field);
-    if stored != before {
-        dirty.mark(field.grid);
-        document.mark_btl_dirty();
-    }
-
-    stored
+/// Feathers 拖柄会停止冒泡，按拾取消息读取真实起止边界。
+#[derive(SystemParam)]
+pub(crate) struct EditEvents<'w, 's> {
+    starts: MessageReader<'w, 's, PointerDragStart>,
+    ends: MessageReader<'w, 's, PointerDragEnd>,
+    cancels: MessageReader<'w, 's, PointerCancel>,
+    windows: MessageReader<'w, 's, WindowFocused>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    buttons: Res<'w, ButtonInput<MouseButton>>,
 }
 
-/// 将数据中的实际值同步到输入框，保证拖拽与截断后显示一致。
-///
-/// 输入框可能在事件排队的同一帧内随面板重建而销毁，因此使用容错写入。
-fn sync_input(commands: &mut Commands, input: Entity, stored: Option<i32>) {
-    if let Some(stored) = stored {
-        commands.entity(input).try_insert(NumberInputValue::I32(stored));
+/// 单帧统一处理文字、拖动和历史意图，先收末值，再收尾或取消，最后同步视图。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_edits(
+    document: Option<ResMut<StageDocument>>,
+    mut dirty: ResMut<DirtyTiles>,
+    mut session: ResMut<EditSession>,
+    mut inputs: InspectorInputs,
+    mut events: EditEvents,
+    mut groups: Groups,
+    gate: EditGate,
+    mut selected: ResMut<SelectedTile>,
+    mut details: ResMut<DetailsDirty>,
+    mut commands: Commands,
+) {
+    let start = events
+        .starts
+        .read()
+        .filter(|e| e.button == PointerButton::Primary)
+        .filter_map(|e| inputs.scrubber(e.entity))
+        .last();
+    let end = events
+        .ends
+        .read()
+        .filter(|e| e.button == PointerButton::Primary)
+        .filter_map(|e| inputs.input(e.entity))
+        .last();
+    let cancel = events.cancels.read().filter_map(|e| inputs.input(e.entity)).last();
+    let lost_window = events.windows.read().filter(|e| !e.focused).count() != 0;
+    let header = session.header;
+    let history = session.history;
+    session.header = None;
+    session.history = None;
+    let mut values = std::mem::take(&mut session.values);
+    let Some(mut document) = document else {
+        // 文档已关闭，界面残留的会话没有可写入的目标。
+        session.reset();
+        return;
+    };
+    let epoch = document.epoch;
+    if session.current.as_ref().is_some_and(|gesture| gesture.input.epoch != epoch) {
+        // 成功换代后旧手势不属于现存文档，不能再写入或阻塞重建。
+        session.reset();
+        values.clear();
+    }
+    let ready = gate.ready();
+    let texts = inputs.read_text(epoch, ready, &session);
+    if !ready {
+        return;
+    }
+
+    let mut echoes = Vec::new();
+    for (input, text, value) in texts {
+        let result = session.preview(&mut document, &mut dirty, input, Source::Text(text), value);
+        if let Ok(stored) = result {
+            echoes.push((input, stored));
+        } else if session.current.as_ref().is_some_and(|g| g.input != input)
+            && let Some(stored) = edit::value(&document, input.target)
+        {
+            echoes.push((input, stored));
+        }
+    }
+    if let Some(input) = start.filter(|input| input.epoch == epoch) {
+        session.suppressed = None;
+        let _ = session.begin(&mut document, input, Source::Drag);
+    }
+    let mut final_drag = None;
+    for NumberChange {
+        input,
+        value,
+        is_final,
+    } in values
+    {
+        if input.epoch != epoch
+            || session.suppressed == Some(input)
+            || inputs.fields.get(input.root).is_err()
+            || (is_final && !session.dragging(input) && start != Some(input) && end != Some(input))
+        {
+            continue;
+        }
+        if let Ok(stored) =
+            session.preview(&mut document, &mut dirty, input, Source::Drag, Some(value))
+        {
+            echoes.push((input, stored));
+            if is_final {
+                final_drag = Some(input);
+            }
+        }
+    }
+
+    let focused = inputs.focus.get().and_then(|e| inputs.input(e));
+    let enter =
+        events.keys.just_pressed(KeyCode::Enter) || events.keys.just_pressed(KeyCode::NumpadEnter);
+    let escape = events.keys.just_pressed(KeyCode::Escape);
+    let cancelled = escape || cancel.is_some_and(|input| session.dragging(input));
+    let history = history.filter(|(requested, _)| *requested == epoch);
+    if let Some(gesture) = &session.current {
+        let input = gesture.input;
+        let ended = match gesture.source {
+            Source::Text(_) => focused != Some(input) || enter,
+            Source::Drag => {
+                final_drag == Some(input)
+                    || end == Some(input)
+                    || events.buttons.just_released(MouseButton::Left)
+            }
+        };
+        if cancelled {
+            if session.cancel(&mut document, &mut dirty).is_ok() {
+                echoes.clear();
+                if let Some(stored) = edit::value(&document, input.target) {
+                    echoes.push((input, stored));
+                }
+                details.0 = true;
+            }
+        } else if ended
+            || lost_window
+            || header.is_some()
+            || history.is_some()
+            || selected.get() != Some(input.grid())
+        {
+            // 拒绝原因保留在会话中，由下方保护草稿并交给状态栏显示。
+            let _ = session.finish_for_action(&mut document);
+        }
+    }
+    for (input, stored) in echoes {
+        inputs.echo(&mut commands, input, stored);
+    }
+    if let Some(gesture) = session.current.as_ref().filter(|g| g.error.is_some()) {
+        inputs.keep_draft(gesture, &mut selected, &mut commands);
+        return;
+    }
+    if focused.is_some() && (enter || escape || header.is_some() || lost_window) {
+        inputs.focus.clear();
+    }
+    if cancelled {
+        return;
+    }
+    if let Some(header) = header {
+        apply_toggle(&mut groups, header);
+    }
+    if let Some((_, command)) = history
+        && command.available(&gate, &session, &document)
+    {
+        match replay_edit(&mut document, &mut dirty, command == HistoryCommand::Redo) {
+            Ok(()) => details.0 = true,
+            Err(error) => commands.queue(move |world: &mut World| {
+                world.resource_mut::<WorkspaceNotice>().set("无法回放编辑", error);
+            }),
+        }
     }
 }
 
@@ -588,35 +950,21 @@ fn rebuild_details(
         .collect::<Vec<_>>();
 
     if let Some(document) = document {
-        let btl = &document.btl;
-        let bin = &document.bin;
-
+        let mut read_only = false;
         for (field, name) in tile_field_names().iter().enumerate() {
-            let Some(value) = tile_field_value(btl, bin, summary.grid, field) else {
-                continue;
+            let target = Target::Tile {
+                grid: summary.grid,
+                field,
             };
-            let editable = if field < 12 {
-                document.bin_saveable
-            } else {
-                document.btl_saveable
-            };
-
-            let striped = rows.len() % 2 == 1;
-            let row = if editable {
-                let (row, input) = spawn_field_row(commands, name, tile_input(value), striped);
-                commands.entity(input).try_insert(TileField {
-                    grid: summary.grid,
-                    field,
-                    epoch: document.epoch,
-                });
-                row
-            } else {
-                spawn_detail_row(commands, name, value.to_string(), striped)
-            };
-            rows.push(row);
+            if let Some((row, editable)) =
+                spawn_field_row(commands, document, target, name, rows.len())
+            {
+                read_only |= !editable;
+                rows.push(row);
+            }
         }
 
-        if !document.bin_saveable || !document.btl_saveable {
+        if read_only {
             rows.push(
                 commands.spawn_scene(placeholder_label("部分字段只读: 文件无法无损写回")).id(),
             );
@@ -672,28 +1020,17 @@ fn spawn_attachment_group(
     attachment: Attachment,
 ) -> Entity {
     let (group, body) = spawn_field_group(commands, owner, title, collapsed);
-    let btl = &document.btl;
     let mut rows = Vec::new();
 
     for (field, name) in field_names(attachment.kind).iter().enumerate() {
-        let Some(value) = field_value(btl, attachment, field) else {
-            continue;
+        let target = Target::Attachment {
+            grid,
+            attachment,
+            field,
         };
-
-        let striped = rows.len() % 2 == 1;
-        let row = if document.btl_saveable {
-            let (row, input) = spawn_field_row(commands, name, attachment_input(value), striped);
-            commands.entity(input).try_insert(AttachmentField {
-                grid,
-                attachment,
-                field,
-                epoch: document.epoch,
-            });
-            row
-        } else {
-            spawn_detail_row(commands, name, value.to_string(), striped)
-        };
-        rows.push(row);
+        if let Some((row, _)) = spawn_field_row(commands, document, target, name, rows.len()) {
+            rows.push(row);
+        }
     }
 
     if rows.is_empty() {
@@ -705,19 +1042,30 @@ fn spawn_attachment_group(
     group
 }
 
-/// 构建名称与数字输入框组成的字段行，返回行实体与输入框实体。
+/// 地块和依附对象都按文档字段定义读取、判定权限。
 fn spawn_field_row(
     commands: &mut Commands,
+    document: &StageDocument,
+    target: Target,
     name: &'static str,
-    input: impl Scene,
-    striped: bool,
-) -> (Entity, Entity) {
+    index: usize,
+) -> Option<(Entity, bool)> {
+    let value = edit::value(document, target)?;
+    let striped = index % 2 == 1;
+    if !edit::writable(document, target) {
+        return Some((spawn_detail_row(commands, name, value.to_string(), striped), false));
+    }
     let label = commands.spawn_scene(field_label(name)).id();
-    let input = commands.spawn_scene(input).id();
-
-    let row = spawn_row(commands, &[label, input], striped);
-
-    (row, input)
+    let root = commands.spawn_scene(field_input(value)).id();
+    commands.entity(root).try_insert(Field {
+        input: Input {
+            root,
+            epoch: document.epoch,
+            target,
+        },
+        displayed: value.to_string(),
+    });
+    Some((spawn_row(commands, &[label, root], striped), true))
 }
 
 /// 构建行容器，交替行使用弱化底色区分相邻条目。
@@ -744,11 +1092,8 @@ fn spawn_row(commands: &mut Commands, children: &[Entity], striped: bool) -> Ent
     row
 }
 
-/// 构建绑定到地块字段的输入框。
-///
-/// `Node` 在 bsn 中只覆盖声明的字段，因此需显式关闭模板的 `flex_grow`，
-/// 否则输入框宽度会随标签长度变化而失去竖向对齐。
-fn tile_input(value: i32) -> impl Scene {
+/// 固定输入宽度，覆盖 Feathers 模板的自动伸展。
+fn field_input(value: i32) -> impl Scene {
     bsn! {
         @FeathersNumberInput
         NumberInputValue::I32(value)
@@ -758,22 +1103,7 @@ fn tile_input(value: i32) -> impl Scene {
             flex_grow: 0.0,
             flex_shrink: 0.0,
         }
-        on(on_tile_field)
-    }
-}
-
-/// 构建绑定到依附对象字段的输入框。
-fn attachment_input(value: i32) -> impl Scene {
-    bsn! {
-        @FeathersNumberInput
-        NumberInputValue::I32(value)
-        NumberInputStep(FIELD_DRAG_STEP)
-        Node {
-            width: px(FIELD_INPUT_WIDTH),
-            flex_grow: 0.0,
-            flex_shrink: 0.0,
-        }
-        on(on_attachment_field)
+        on(on_field)
     }
 }
 
@@ -848,4 +1178,111 @@ fn spawn_detail_row(
     let value = commands.spawn_scene(value_label(value)).id();
 
     spawn_row(commands, &[label, value], striped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wc4::AttachmentKind;
+
+    /// 构造一个尚未绑定界面实体的输入。
+    fn input(target: Target) -> Input {
+        Input {
+            root: Entity::PLACEHOLDER,
+            epoch: 3,
+            target,
+        }
+    }
+
+    /// 旧控件只按绑定的目标定位，不借用当前选区。
+    #[test]
+    fn input_grid_follows_its_bound_target() {
+        let grid = IVec2::new(4, 9);
+        let tile = input(Target::Tile {
+            grid,
+            field: 0,
+        });
+        let attachment = input(Target::Attachment {
+            grid,
+            attachment: Attachment {
+                kind: AttachmentKind::City,
+                index: 1,
+            },
+            field: 2,
+        });
+
+        assert_eq!(tile.grid(), grid);
+        assert_eq!(attachment.grid(), grid);
+    }
+
+    /// 只有文本真正变化才登记，用于过滤初始化和程序回填。
+    #[test]
+    fn field_change_ignores_identical_echoes() {
+        let mut field = Field {
+            input: input(Target::Tile {
+                grid: IVec2::ZERO,
+                field: 0,
+            }),
+            displayed: "-".to_owned(),
+        };
+
+        assert!(!field.changed("-".to_owned()));
+        assert!(field.changed(String::new()));
+        assert_eq!(field.displayed, "");
+    }
+
+    /// 同帧最多保留第一个历史请求，重置后旧草稿和抑制状态一并清除。
+    #[test]
+    fn history_request_is_first_wins_and_reset_clears_state() {
+        let target = Target::Tile {
+            grid: IVec2::ZERO,
+            field: 0,
+        };
+        let mut session = EditSession::default();
+        session.request_history(1, HistoryCommand::Undo);
+        session.request_history(2, HistoryCommand::Redo);
+        assert_eq!(session.history, Some((1, HistoryCommand::Undo)));
+
+        session.values.push(NumberChange {
+            input: input(target),
+            value: 7,
+            is_final: true,
+        });
+        session.header = Some(Entity::PLACEHOLDER);
+        session.suppressed = Some(input(target));
+        session.reset();
+
+        assert!(session.history.is_none());
+        assert!(session.header.is_none());
+        assert!(session.values.is_empty());
+        assert!(session.suppressed.is_none());
+        assert!(!session.active());
+        assert!(!session.blocked());
+    }
+
+    /// 仅非法草稿阻塞依赖终值的动作，并共用同一条提示。
+    #[test]
+    fn error_gesture_blocks_and_reports_the_same_reason() {
+        let mut session = EditSession {
+            current: Some(Gesture {
+                input: input(Target::Tile {
+                    grid: IVec2::ZERO,
+                    field: 0,
+                }),
+                id: 1,
+                source: Source::Drag,
+                last: Some(2),
+                error: None,
+            }),
+            ..Default::default()
+        };
+
+        assert!(session.active());
+        assert!(!session.blocked());
+        assert_eq!(session.problem(), None);
+
+        session.current.as_mut().unwrap().error = Some(INVALID_INPUT);
+        assert!(session.blocked());
+        assert_eq!(session.problem(), Some(INVALID_INPUT));
+    }
 }

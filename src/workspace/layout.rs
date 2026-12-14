@@ -2,8 +2,10 @@
 
 use bevy::prelude::Resource;
 use std::{
-    fs,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use super::{error::WorkspaceError, rel_path::RelPath};
@@ -125,69 +127,188 @@ impl Workspace {
 
     /// 读取资源文件。
     pub(crate) fn read(&self, path: &RelPath) -> Result<Vec<u8>, WorkspaceError> {
-        let full = self.resolve(path);
-        let metadata =
-            fs::metadata(&full).map_err(|error| WorkspaceError::at(&full, error.to_string()))?;
-
-        if metadata.len() > super::MAX_FILE_SIZE {
-            return Err(WorkspaceError::at(full, "文件超过 512 MB 安全上限"));
-        }
-
-        let bytes =
-            fs::read(&full).map_err(|error| WorkspaceError::at(&full, error.to_string()))?;
-        if bytes.len() as u64 > super::MAX_FILE_SIZE {
-            return Err(WorkspaceError::at(&full, "文件超过 512 MB 安全上限"));
-        }
-
-        Ok(bytes)
+        Ok(read_bounded(&self.resolve(path))?.0)
     }
 
-    /// 将资源文件写回 Workspace。
-    ///
-    /// 写入使用同目录临时文件并原子替换；目标路径会再次校验位于资源根内。
-    pub(crate) fn write_atomic(&self, path: &RelPath, bytes: &[u8]) -> Result<(), WorkspaceError> {
+    /// 用同一个文件句柄读取实际字节和元数据。保存用的物理文件不能是链接。
+    pub(super) fn read_target(
+        &self,
+        path: &RelPath,
+    ) -> Result<(Vec<u8>, Metadata), WorkspaceError> {
         let full = self.resolve(path);
-        self.ensure_inside(&full)?;
-        if fs::symlink_metadata(&full)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false)
+        self.target_metadata(&full)?;
+        read_bounded(&full)
+    }
+
+    fn target_metadata(&self, full: &Path) -> Result<Metadata, WorkspaceError> {
+        self.ensure_inside(full)?;
+        let metadata = fs::symlink_metadata(full)
+            .map_err(|error| WorkspaceError::at(full, error.to_string()))?;
+        if is_link(&metadata) || !metadata.is_file() {
+            return Err(WorkspaceError::at(full, "目标不是普通文件或是链接"));
+        }
+        check_size(full, metadata.len())?;
+        Ok(metadata)
+    }
+
+    /// 不截断目标。使用实际打开权限和同目录独占创建检查文件及父目录可写，
+    /// 全批预留完成前不写入数据。已有临时文件（包括链接）一律不复用。
+    pub(super) fn reserve_replace(
+        &self,
+        path: &RelPath,
+    ) -> Result<AtomicReplace<'_>, WorkspaceError> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let full = self.resolve(path);
+        let metadata = self.target_metadata(&full)?;
+        if metadata.permissions().readonly() {
+            return Err(WorkspaceError::at(&full, "文件为只读"));
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(&full)
+            .map_err(|error| WorkspaceError::at(&full, format!("目标不可写: {error}")))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            return Err(WorkspaceError::at(&full, "拒绝写入符号链接文件"));
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-
-        let parent =
-            full.parent().ok_or_else(|| WorkspaceError::at(&full, "目标文件没有父目录"))?;
-        fs::create_dir_all(parent)
-            .map_err(|error| WorkspaceError::at(parent, error.to_string()))?;
-
-        let temp = full.with_file_name(format!(
-            ".{}.tmp",
-            full.file_name().and_then(|name| name.to_str()).unwrap_or("emodule")
-        ));
-
-        fs::write(&temp, bytes).map_err(|error| WorkspaceError::at(&temp, error.to_string()))?;
-
-        fs::rename(&temp, &full).map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            WorkspaceError::at(&full, error.to_string())
-        })?;
-
-        Ok(())
+        for _ in 0..32 {
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp = full.with_file_name(format!(".emodule-{}-{serial}.tmp", std::process::id()));
+            match options.open(&temp) {
+                Ok(file) => {
+                    return Ok(AtomicReplace {
+                        workspace: self,
+                        target: full,
+                        temp: Some(temp),
+                        file: Some(file),
+                        permissions: metadata.permissions(),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(WorkspaceError::at(
+                        &full,
+                        format!("不能创建同目录临时文件: {error}"),
+                    ));
+                }
+            }
+        }
+        Err(WorkspaceError::at(full, "无法预留唯一的同目录临时文件"))
     }
 
-    /// 检查路径位于资源根内。
-    pub(crate) fn ensure_inside(&self, path: &Path) -> Result<(), WorkspaceError> {
-        let parent = path.parent().unwrap_or(path);
-        let canonical_parent = dunce::canonicalize(parent)
+    /// 以打开时的 canonical 根为边界，不跟随被调换的根或祖先链接。
+    fn ensure_inside(&self, path: &Path) -> Result<(), WorkspaceError> {
+        let parent = path.parent().ok_or_else(|| WorkspaceError::at(path, "目标文件没有父目录"))?;
+        let relative = parent
+            .strip_prefix(&self.assets_root)
+            .map_err(|_| WorkspaceError::at(path, "目标路径位于 Workspace 之外"))?;
+        let mut dir = self.assets_root.clone();
+        for component in std::iter::once(None).chain(relative.iter().map(Some)) {
+            if let Some(component) = component {
+                dir.push(component);
+            }
+            let metadata = fs::symlink_metadata(&dir)
+                .map_err(|error| WorkspaceError::at(&dir, error.to_string()))?;
+            if is_link(&metadata) || !metadata.is_dir() {
+                return Err(WorkspaceError::at(&dir, "目标父目录不是普通目录或是链接"));
+            }
+        }
+        let canonical = dunce::canonicalize(parent)
             .map_err(|error| WorkspaceError::at(parent, error.to_string()))?;
-        let root =
-            dunce::canonicalize(&self.assets_root).unwrap_or_else(|_| self.assets_root.clone());
-
-        if !canonical_parent.starts_with(&root) {
+        if !canonical.starts_with(&self.assets_root) {
             return Err(WorkspaceError::at(path, "目标路径位于 Workspace 之外"));
         }
-
         Ok(())
+    }
+}
+
+/// Windows 的目录联接也是重解析点，不一定表现为普通符号链接。
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn check_size(path: &Path, len: u64) -> Result<(), WorkspaceError> {
+    if len > super::MAX_FILE_SIZE {
+        Err(WorkspaceError::at(path, "文件超过 512 MB 安全上限"))
+    } else {
+        Ok(())
+    }
+}
+
+fn read_bounded(full: &Path) -> Result<(Vec<u8>, Metadata), WorkspaceError> {
+    let at = |error: io::Error| WorkspaceError::at(full, error.to_string());
+    let mut file = File::open(full).map_err(at)?;
+    let metadata = file.metadata().map_err(at)?;
+    if !metadata.is_file() {
+        return Err(WorkspaceError::at(full, "目标不是普通文件"));
+    }
+    check_size(full, metadata.len())?;
+    let mut bytes = Vec::new();
+    (&mut file).take(super::MAX_FILE_SIZE + 1).read_to_end(&mut bytes).map_err(at)?;
+    check_size(full, bytes.len() as u64)?;
+    let metadata = file.metadata().map_err(at)?;
+    if metadata.len() != bytes.len() as u64 {
+        return Err(WorkspaceError::at(full, "读取期间文件长度发生变化"));
+    }
+    Ok((bytes, metadata))
+}
+
+/// 只清理本次独占创建、尚未提交的临时文件。
+pub(super) struct AtomicReplace<'a> {
+    workspace: &'a Workspace,
+    target: PathBuf,
+    temp: Option<PathBuf>,
+    file: Option<File>,
+    permissions: fs::Permissions,
+}
+
+impl AtomicReplace<'_> {
+    pub(super) fn write_atomic(
+        mut self,
+        bytes: &[u8],
+        recheck: impl FnOnce() -> Result<(), WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        check_size(&self.target, bytes.len() as u64)?;
+        let mut file = self.file.take().expect("reserved file");
+        file.write_all(bytes)
+            .and_then(|()| file.set_permissions(self.permissions.clone()))
+            .and_then(|()| file.sync_all())
+            .map_err(|error| {
+                WorkspaceError::at(&self.target, format!("临时文件写入失败: {error}"))
+            })?;
+        drop(file);
+        // 在耗时的临时文件写入之后、rename 之前复核；这不是跨进程锁。
+        let temp = self.temp.as_ref().expect("reserved path");
+        if self.workspace.target_metadata(temp)?.len() != bytes.len() as u64 {
+            return Err(WorkspaceError::at(temp, "临时文件已发生变化"));
+        }
+        recheck()?;
+        fs::rename(temp, &self.target)
+            .map_err(|error| WorkspaceError::at(&self.target, format!("替换失败: {error}")))?;
+        self.temp = None;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicReplace<'_> {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let Some(temp) = &self.temp
+            && self.workspace.ensure_inside(temp).is_ok()
+        {
+            let _ = fs::remove_file(temp);
+        }
     }
 }
 
@@ -275,6 +396,57 @@ mod tests {
     }
 
     #[test]
+    fn failed_recheck_preserves_target_and_cleans_reservation() {
+        let root = temp_workspace("failed-recheck");
+        let workspace = Workspace::open(&root).unwrap();
+        let path = RelPath::parse("world.bin").unwrap();
+        let replacement = workspace.reserve_replace(&path).unwrap();
+        let temp = replacement.temp.clone().unwrap();
+        let result = replacement.write_atomic(b"new", || Err(WorkspaceError::new("内容冲突")));
+        assert!(result.is_err());
+        assert!(!temp.exists());
+        assert!(workspace.read_target(&path).unwrap().0.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn target_reads_and_reservations_reject_oversize_files() {
+        let root = temp_workspace("too-large");
+        let workspace = Workspace::open(&root).unwrap();
+        let path = RelPath::parse("world.bin").unwrap();
+        File::options()
+            .write(true)
+            .open(workspace.resolve(&path))
+            .unwrap()
+            .set_len(crate::workspace::MAX_FILE_SIZE + 1)
+            .unwrap();
+        assert!(workspace.read_target(&path).is_err());
+        assert!(workspace.reserve_replace(&path).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_reads_and_reservations_reject_links() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_workspace("linked-target");
+        let workspace = Workspace::open(&root).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("stage.btl"), b"unchanged").unwrap();
+        symlink(&outside, workspace.assets_root.join("linked")).unwrap();
+        symlink(outside.join("stage.btl"), workspace.assets_root.join("leaf.btl")).unwrap();
+        for name in ["linked/stage.btl", "leaf.btl"] {
+            let path = RelPath::parse(name).unwrap();
+            assert!(workspace.read_target(&path).is_err());
+            assert!(workspace.reserve_replace(&path).is_err());
+        }
+        assert_eq!(fs::read(outside.join("stage.btl")).unwrap(), b"unchanged");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn write_atomic_replaces_existing_file() {
         let root = temp_workspace("write");
         let workspace = Workspace::open(&root).unwrap();
@@ -282,7 +454,7 @@ mod tests {
         let full = workspace.resolve(&path);
 
         fs::write(&full, b"old").unwrap();
-        workspace.write_atomic(&path, b"new").unwrap();
+        workspace.reserve_replace(&path).unwrap().write_atomic(b"new", || Ok(())).unwrap();
 
         assert_eq!(fs::read(&full).unwrap(), b"new");
 

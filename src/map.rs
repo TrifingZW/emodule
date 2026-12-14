@@ -14,8 +14,8 @@ use crate::{
     camera::MapCamera,
     state::EditorState,
     wc4::{
-        Bin, Btl, INNER_RADIUS, OUTER_RADIUS, StageDocument, TileOwners, Z_COUNTRY_BOUNDARIES,
-        Z_GRID, Z_PROVINCE_BOUNDARIES, grid_to_world, province_at, water_at,
+        Bin, Btl, DirtyTiles, INNER_RADIUS, OUTER_RADIUS, StageDocument, TileOwners,
+        Z_COUNTRY_BOUNDARIES, Z_GRID, Z_PROVINCE_BOUNDARIES, grid_to_world, province_at, water_at,
     },
 };
 
@@ -46,7 +46,12 @@ pub(crate) struct MapOverlayPlugin;
 impl Plugin for MapOverlayPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(Material2dPlugin::<OverlayLineMaterial>::default())
-            .add_systems(Update, (draw_grid, draw_province_boundaries, draw_country_boundaries));
+            .add_systems(Update, draw_grid)
+            .add_systems(
+                PostUpdate,
+                (draw_province_boundaries, draw_country_boundaries)
+                    .before(crate::wc4::refresh_tiles),
+            );
     }
 }
 
@@ -135,6 +140,8 @@ pub(crate) struct ProvinceOverlayState {
     segments: Vec<(Vec2, Vec2)>,
     built_scale: f32,
     fixed_width: bool,
+    /// 线段对应的文档代次。
+    built_epoch: Option<u64>,
 }
 
 /// 标记国界覆盖层根实体。
@@ -148,6 +155,8 @@ pub(crate) struct CountryOverlayState {
     segments: Vec<(Vec2, Vec2)>,
     built_scale: f32,
     fixed_width: bool,
+    /// 线段对应的文档代次。
+    built_epoch: Option<u64>,
 }
 
 /// 管理网格覆盖层的生成、线宽与可见性。
@@ -252,9 +261,11 @@ fn draw_grid(
 }
 
 /// 管理省界覆盖层的生成、更新、线宽与可见性。
+#[allow(clippy::too_many_arguments)]
 fn draw_province_boundaries(
     state: Res<EditorState>,
     document: Option<Res<StageDocument>>,
+    mut dirty: ResMut<DirtyTiles>,
     camera: Single<&Projection, With<MapCamera>>,
     mut overlay: Query<
         (Entity, &mut Visibility, Option<&mut ProvinceOverlayState>),
@@ -275,7 +286,6 @@ fn draw_province_boundaries(
     } else {
         Visibility::Hidden
     };
-    let data_changed = document.as_ref().is_some_and(|document| document.is_changed());
 
     if let Ok((root, mut visibility, overlay_state)) = overlay.single_mut() {
         let was_visible = *visibility == Visibility::Visible;
@@ -292,15 +302,20 @@ fn draw_province_boundaries(
         let btl = &document.btl;
         let bin = &document.bin;
 
+        // 只消费本代次真正改变省份的标记，保存与无关字段不再触发重建。
+        let data_changed = dirty.take_province_boundaries(document.epoch);
+        let document_changed = overlay_state
+            .as_ref()
+            .is_none_or(|overlay| overlay.built_epoch != Some(document.epoch));
         let width_changed = overlay_state.as_ref().is_none_or(|overlay| {
             overlay.fixed_width != fixed || (fixed && needs_rebuild(overlay.built_scale, scale))
         });
-        if was_visible && !data_changed && !width_changed {
+        if was_visible && !data_changed && !document_changed && !width_changed {
             return;
         }
 
         if let Some(mut overlay_state) = overlay_state {
-            if data_changed || !was_visible {
+            if data_changed || document_changed || !was_visible {
                 overlay_state.segments = province_boundary_segments(btl, bin);
             }
             rebuild_line_mesh(
@@ -316,11 +331,12 @@ fn draw_province_boundaries(
             );
             overlay_state.built_scale = scale;
             overlay_state.fixed_width = fixed;
+            overlay_state.built_epoch = Some(document.epoch);
             return;
         }
 
         commands.entity(root).despawn_related::<Children>();
-        let overlay_state = spawn_province_child(
+        let mut overlay_state = spawn_province_child(
             &mut commands,
             &mut meshes,
             &mut materials,
@@ -330,6 +346,7 @@ fn draw_province_boundaries(
             scale,
             fixed,
         );
+        overlay_state.built_epoch = Some(document.epoch);
         commands.entity(root).insert(overlay_state);
         return;
     }
@@ -343,6 +360,8 @@ fn draw_province_boundaries(
     };
     let btl = &document.btl;
     let bin = &document.bin;
+    // 新建覆盖层已覆盖当前数据，丢弃同帧待刷标记。
+    dirty.take_province_boundaries(document.epoch);
 
     if !overlay.is_empty() {
         warn!("检测到重复的省界覆盖层根节点，已跳过生成");
@@ -356,7 +375,7 @@ fn draw_province_boundaries(
             Visibility::Visible,
         ))
         .id();
-    let overlay_state = spawn_province_child(
+    let mut overlay_state = spawn_province_child(
         &mut commands,
         &mut meshes,
         &mut materials,
@@ -366,13 +385,16 @@ fn draw_province_boundaries(
         scale,
         fixed,
     );
+    overlay_state.built_epoch = Some(document.epoch);
     commands.entity(root).insert(overlay_state);
 }
 
 /// 管理国界覆盖层的生成、更新、线宽与可见性。
+#[allow(clippy::too_many_arguments)]
 fn draw_country_boundaries(
     state: Res<EditorState>,
     document: Option<Res<StageDocument>>,
+    mut dirty: ResMut<DirtyTiles>,
     camera: Single<&Projection, With<MapCamera>>,
     mut overlay: Query<
         (Entity, &mut Visibility, Option<&mut CountryOverlayState>),
@@ -393,7 +415,6 @@ fn draw_country_boundaries(
     } else {
         Visibility::Hidden
     };
-    let data_changed = document.as_ref().is_some_and(|document| document.is_changed());
 
     if let Ok((root, mut visibility, overlay_state)) = overlay.single_mut() {
         let was_visible = *visibility == Visibility::Visible;
@@ -410,15 +431,20 @@ fn draw_country_boundaries(
         let btl = &document.btl;
         let bin = &document.bin;
 
+        // 水陆翻转与归属变化才登记国界，普通字段编辑不再全刷。
+        let data_changed = dirty.take_country_boundaries(document.epoch);
+        let document_changed = overlay_state
+            .as_ref()
+            .is_none_or(|overlay| overlay.built_epoch != Some(document.epoch));
         let width_changed = overlay_state.as_ref().is_none_or(|overlay| {
             overlay.fixed_width != fixed || (fixed && needs_rebuild(overlay.built_scale, scale))
         });
-        if was_visible && !data_changed && !width_changed {
+        if was_visible && !data_changed && !document_changed && !width_changed {
             return;
         }
 
         if let Some(mut overlay_state) = overlay_state {
-            if data_changed || !was_visible {
+            if data_changed || document_changed || !was_visible {
                 overlay_state.segments = country_boundary_segments(btl, bin);
             }
             rebuild_line_mesh(
@@ -429,11 +455,12 @@ fn draw_country_boundaries(
             );
             overlay_state.built_scale = scale;
             overlay_state.fixed_width = fixed;
+            overlay_state.built_epoch = Some(document.epoch);
             return;
         }
 
         commands.entity(root).despawn_related::<Children>();
-        let overlay_state = spawn_country_child(
+        let mut overlay_state = spawn_country_child(
             &mut commands,
             &mut meshes,
             &mut materials,
@@ -443,6 +470,7 @@ fn draw_country_boundaries(
             scale,
             fixed,
         );
+        overlay_state.built_epoch = Some(document.epoch);
         commands.entity(root).insert(overlay_state);
         return;
     }
@@ -456,6 +484,8 @@ fn draw_country_boundaries(
     };
     let btl = &document.btl;
     let bin = &document.bin;
+    // 新建覆盖层已覆盖当前数据，丢弃同帧待刷标记。
+    dirty.take_country_boundaries(document.epoch);
 
     if !overlay.is_empty() {
         warn!("检测到重复的国界覆盖层根节点，已跳过生成");
@@ -469,7 +499,7 @@ fn draw_country_boundaries(
             Visibility::Visible,
         ))
         .id();
-    let overlay_state = spawn_country_child(
+    let mut overlay_state = spawn_country_child(
         &mut commands,
         &mut meshes,
         &mut materials,
@@ -479,6 +509,7 @@ fn draw_country_boundaries(
         scale,
         fixed,
     );
+    overlay_state.built_epoch = Some(document.epoch);
     commands.entity(root).insert(overlay_state);
 }
 
@@ -579,6 +610,7 @@ fn spawn_province_child(
         segments,
         built_scale: scale,
         fixed_width: fixed,
+        built_epoch: None,
     }
 }
 
@@ -614,6 +646,7 @@ fn spawn_country_child(
         segments,
         built_scale: scale,
         fixed_width: fixed,
+        built_epoch: None,
     }
 }
 

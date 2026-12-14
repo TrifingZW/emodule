@@ -11,7 +11,8 @@ use bevy::{input_focus::tab_navigation::TabGroup, prelude::*};
 
 use crate::camera::MapCamera;
 
-pub(crate) use inspector::{pointer_released, update_tile_details, write_fields_from_text};
+pub(crate) use inspector::{EditSession, collect_edits, pointer_released, update_tile_details};
+pub(crate) use menu::sync_history_menu;
 pub(crate) use status::update_status;
 pub(crate) use viewport::sync_hide_city_names_toggle;
 pub(crate) use workspace::{

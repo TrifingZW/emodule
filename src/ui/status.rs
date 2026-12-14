@@ -10,7 +10,10 @@ use crate::{
     workspace::{StagePhase, Workspace, WorkspacePhase, WorkspaceReport},
 };
 
-use super::{INK, LINE, SPACE_LG, STATUS_BAR_HEIGHT, SURFACE, ui_text, workspace::request_report};
+use super::{
+    INK, LINE, SPACE_LG, STATUS_BAR_HEIGHT, SURFACE, inspector::EditSession, ui_text,
+    workspace::request_report,
+};
 
 /// 标记底栏中的文档状态文本。
 #[derive(Component, Clone, Default)]
@@ -65,6 +68,16 @@ fn document_state(dirty: bool, scene_writable: bool, terrain_writable: bool) -> 
     }
 }
 
+/// 只列出尚未确认保存的物理文件。
+fn pending_files(btl: bool, bin: bool) -> &'static str {
+    match (btl, bin) {
+        (true, true) => " · BTL、BIN",
+        (true, false) => " · BTL",
+        (false, true) => " · BIN",
+        (false, false) => "",
+    }
+}
+
 /// 将文档、加载状态及资源摘要反映到底栏。
 pub(crate) fn update_status(
     workspace: Option<Res<Workspace>>,
@@ -72,6 +85,7 @@ pub(crate) fn update_status(
     phase: Res<WorkspacePhase>,
     stage: Res<StagePhase>,
     report: Res<WorkspaceReport>,
+    session: Res<EditSession>,
     mut texts: ParamSet<(
         Query<&mut Text, With<DocumentStatus>>,
         Query<&mut Text, With<ReportStatus>>,
@@ -79,6 +93,7 @@ pub(crate) fn update_status(
 ) {
     if phase.is_changed()
         || stage.is_changed()
+        || session.is_changed()
         || workspace.as_ref().is_some_and(|value| value.is_changed())
         || document.as_ref().is_some_and(|value| value.is_changed())
     {
@@ -88,21 +103,31 @@ pub(crate) fn update_status(
             (WorkspacePhase::Empty, _, _, _) => "未打开工作区".to_owned(),
             (_, StagePhase::Preparing, _, _) => "正在加载场景…".to_owned(),
             (_, _, Some(workspace), Some(document)) => {
-                let terrain_writable = if document.embedded_terrain {
-                    document.btl_saveable
+                let files = pending_files(document.btl_dirty(), document.bin_dirty());
+                if let Some(error) = session.problem() {
+                    format!("编辑未完成  ·  {error}{files}")
+                } else if document.has_unverified() {
+                    let feedback = document.save_feedback().unwrap_or("请重试保存");
+                    format!("保存待核实{files}  ·  {feedback}")
+                } else if let Some(feedback) = document.save_feedback() {
+                    format!("保存未完成{files}  ·  {feedback}")
                 } else {
-                    document.bin_saveable
-                };
-                let state =
-                    document_state(document.dirty(), document.btl_saveable, terrain_writable);
-                let master = &document.btl.master;
-                format!(
-                    "{state}  ·  {}  ·  {}  ·  {}×{}",
-                    workspace.name,
-                    document.label(),
-                    master.map_width,
-                    master.map_height
-                )
+                    let terrain_writable = if document.embedded_terrain {
+                        document.btl_saveable
+                    } else {
+                        document.bin_saveable
+                    };
+                    let state =
+                        document_state(document.dirty(), document.btl_saveable, terrain_writable);
+                    let master = &document.btl.master;
+                    format!(
+                        "{state}{files}  ·  {}  ·  {}  ·  {}×{}",
+                        workspace.name,
+                        document.label(),
+                        master.map_width,
+                        master.map_height
+                    )
+                }
             }
             (_, _, Some(workspace), None) => format!("{}  ·  未打开场景", workspace.name),
             _ => "未打开场景".to_owned(),
@@ -132,6 +157,15 @@ pub(crate) fn update_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 部分成功后只提示未确认的那一个文件。
+    #[test]
+    fn only_pending_files_are_listed() {
+        assert_eq!(pending_files(false, false), "");
+        assert_eq!(pending_files(true, false), " · BTL");
+        assert_eq!(pending_files(false, true), " · BIN");
+        assert_eq!(pending_files(true, true), " · BTL、BIN");
+    }
 
     /// 未保存修改优先显示，未修改时分别区分两类文件的写权限。
     #[test]
